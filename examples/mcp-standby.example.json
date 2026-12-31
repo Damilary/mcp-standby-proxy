@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "default_idle_seconds": 240,
+  "servers": {
+    "filesystem": {
+      "priority": "ondemand",
+      "idle_seconds": 240,
+      "sandbox_home": true,
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/path/to/workspace"
+      ]
+    },
+    "fetch": {
+      "priority": "ondemand",
+      "idle_seconds": 240,
+      "sandbox_home": true,
+      "command": "uvx",
+      "args": [
+        "mcp-server-fetch"
+      ]
+    },
+    "docs": {
+      "priority": "always_on",
+      "idle_seconds": 0,
+      "sandbox_home": false,
+      "command": "node",
+      "args": [
+        "/path/to/docs-mcp/index.js"
+      ],
+      "env": {
+        "LOG_LEVEL": "warn"
+      }
+    }
+  }
+}

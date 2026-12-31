@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format follows Keep a Changelog (https://keepachangelog.com/en/1.1.0/) and Semantic Versioning (https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-31
+
+### Added
+
+- Zero-dependency Python package `mcp-standby-proxy` with console entry point and `python -m mcp_standby_proxy` support.
+- Priority-tiered stdio proxy supporting `ondemand` lazy wake with idle reaping (default 240 seconds) and `always_on` mode.
+- Disk-backed discovery cache for `initialize`, `tools/list`, `resources/list`, and `prompts/list`, with `_refresh` cache bypass.
+- Optional `sandbox_home` environment redirection for `USERPROFILE`, `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME`.
+- Support for both newline-delimited JSON and LSP `Content-Length` framing.
+- Cross-platform process-tree shutdown (`taskkill /T /F` on Windows, process-group signaling on POSIX).
+- Environment and CLI configuration through `MCP_STANDBY_CONFIG`, `MCP_STANDBY_HOME`, `--config`, `--home`, `--server`, `--status`, and `--version`.
+- Unit test suite, repository hygiene validator, sanitized example configuration, and cross-OS GitHub Actions CI.

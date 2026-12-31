@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-standby-proxy"
+version = "0.1.0"
+description = "Zero-dependency Python stdio standby and idle-sleep proxy for MCP servers."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+authors = [
+    { name = "Abdulrahman Damilare Jimoh" },
+]
+keywords = ["mcp", "model-context-protocol", "stdio", "proxy", "idle-sleep"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Damilary/mcp-standby-proxy"
+Repository = "https://github.com/Damilary/mcp-standby-proxy"
+Issues = "https://github.com/Damilary/mcp-standby-proxy/issues"
+Organization = "https://github.com/veloce-creative"
+
+[project.scripts]
+mcp-standby-proxy = "mcp_standby_proxy.proxy:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
