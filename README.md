@@ -145,7 +145,7 @@ The command prints JSON containing each server's priority, idle timeout, state (
 ## Limitations
 
 - Request forwarding is synchronous and has head-of-line blocking: one slow child response holds later requests on the same stdio channel. Non-initialization client notifications are currently dropped. Async multiplexing is deferred to `0.2.0`.
-- On-demand servers lose in-memory session state when reaped for inactivity. Set `priority` to `"always_on"` or `idle_seconds` to `0` for servers that must keep open sockets or in-memory state between infrequent calls.
+- On-demand servers lose in-memory session state when reaped for inactivity. Set `priority` to `"always_on"` for servers that must keep open sockets or in-memory state between infrequent calls.
 - Because cached `tools/list`, `resources/list`, and `prompts/list` responses persist on disk, tool schema changes on an upgraded server are picked up after sending `"_refresh": true` in request `params` or deleting `<home>/cache/<server_id>.json`.
 - Each proxy process manages one configured server ID over stdio, matching how MCP clients launch stdio servers.
 

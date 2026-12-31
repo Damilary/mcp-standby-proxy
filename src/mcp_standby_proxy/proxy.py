@@ -103,7 +103,12 @@ def _pid_is_running(pid: Any) -> bool:
     except PermissionError:
         return True
     except OSError as exc:
-        return exc.errno != errno.ESRCH
+        if exc.errno == errno.ESRCH:
+            return False
+        return not (
+            os.name == "nt"
+            and (exc.errno == errno.EINVAL or getattr(exc, "winerror", None) == 87)
+        )
     return True
 
 

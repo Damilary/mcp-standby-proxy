@@ -183,8 +183,11 @@ def check_repo(root: Path = ROOT) -> list[str]:
             errors.append(f"missing required file: {rel_str}")
 
     for path in root.rglob("*"):
+        rel = path.relative_to(root)
+        if any(part in SKIP_DIRS or part.endswith(".egg-info") for part in rel.parts):
+            continue
         if path.is_symlink():
-            errors.append(f"symlink is not permitted: {path.relative_to(root).as_posix()}")
+            errors.append(f"symlink is not permitted: {rel.as_posix()}")
             continue
         if not path.is_file():
             continue

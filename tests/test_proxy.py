@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -35,7 +36,7 @@ from mcp_standby_proxy import (
     print_status,
     read_framed_message,
 )
-from mcp_standby_proxy.proxy import _windows_cmd_command_line
+from mcp_standby_proxy.proxy import _pid_is_running, _windows_cmd_command_line
 
 PY = sys.executable
 
@@ -562,6 +563,13 @@ class McpStandbyProxyTests(unittest.TestCase):
             self.assertEqual(resp["error"]["code"], -32003)
         finally:
             close_proc(proc)
+
+    def test_windows_pid_liveness_treats_einval_as_dead(self) -> None:
+        windows_os = mock.Mock()
+        windows_os.name = "nt"
+        windows_os.kill.side_effect = OSError(errno.EINVAL, "Invalid argument")
+        with mock.patch("mcp_standby_proxy.proxy.os", windows_os):
+            self.assertFalse(_pid_is_running(12345))
 
     def test_windows_cmd_command_line_quotes_paths_and_args_with_spaces(self) -> None:
         command = _windows_cmd_command_line(
