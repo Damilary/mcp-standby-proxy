@@ -20,5 +20,7 @@ Include:
 ## Scope notes
 
 - `mcp-standby-proxy` executes commands defined in your local `mcp-standby.json` config file. Treat that config file with the same permissions you give your MCP client configuration.
-- `sandbox_home` redirects `USERPROFILE`, `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` to reduce dotfile clutter in your real home directory. It is not an OS security sandbox and does not restrict filesystem, network, or process access.
-- Server IDs are validated against `[A-Za-z0-9][A-Za-z0-9_.-]*` to prevent path traversal when creating cache, state, and sandbox directories.
+- `sandbox_home` redirects `USERPROFILE`, `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` to reduce dotfile clutter in your real home directory. It does not redirect `APPDATA`, `LOCALAPPDATA`, or `XDG_DATA_HOME`. It is not an OS security sandbox and does not restrict filesystem, network, or process access.
+- Windows `.cmd` and `.bat` commands execute through `cmd.exe /d /s /c`. Arguments containing `&`, `|`, `%`, or `^` pass through the command processor and may be interpreted as shell syntax. Avoid passing untrusted values in such arguments.
+- Server IDs are validated against `[A-Za-z0-9][A-Za-z0-9_.-]*`, cannot end in a dot, and reject Windows reserved device names to prevent path traversal and cross-platform path ambiguity when creating cache, state, and sandbox directories.
+- On POSIX, created state, cache, and sandbox directories use mode `0o700`, and JSON state/cache files use mode `0o600`.

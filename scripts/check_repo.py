@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
 import sys
 import tomllib
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,6 +25,7 @@ REQUIRED_FILES = (
     "pyproject.toml",
     "scripts/check_repo.py",
     "src/mcp_standby_proxy/__init__.py",
+    "src/mcp_standby_proxy/_version.py",
     "src/mcp_standby_proxy/__main__.py",
     "src/mcp_standby_proxy/proxy.py",
     "tests/test_proxy.py",
@@ -77,7 +79,7 @@ EMOJI_RE = re.compile(
 
 def iter_repo_files(root: Path):
     for path in sorted(root.rglob("*")):
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             continue
         rel = path.relative_to(root)
         if any(part in SKIP_DIRS or part.endswith(".egg-info") for part in rel.parts):
@@ -87,6 +89,92 @@ def iter_repo_files(root: Path):
         yield path, rel
 
 
+def _positive_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value > 0
+    )
+
+
+def _validate_example_config(example: object) -> list[str]:
+    issues: list[str] = []
+    if not isinstance(example, dict):
+        return ["example config must be a JSON object"]
+    schema_version = example.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != 1:
+        issues.append("example schema_version must equal integer 1")
+    if not _positive_number(example.get("default_idle_seconds")):
+        issues.append("example default_idle_seconds must be a positive number")
+    servers = example.get("servers")
+    if not isinstance(servers, dict) or not servers:
+        return issues + ["example servers must be a non-empty object"]
+    reserved = {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+    server_id_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+    for sid, cfg in servers.items():
+        if (
+            not isinstance(sid, str)
+            or not server_id_re.fullmatch(sid)
+            or sid.endswith(".")
+            or sid.split(".", 1)[0].upper() in reserved
+        ):
+            issues.append(f"example server id is invalid: {sid!r}")
+        if not isinstance(cfg, dict):
+            issues.append(f"example server {sid!r} must be an object")
+            continue
+        if cfg.get("priority", "ondemand") not in ("always_on", "ondemand"):
+            issues.append(f"example server {sid!r} priority is invalid")
+        if not isinstance(cfg.get("command"), str) or not cfg["command"].strip():
+            issues.append(f"example server {sid!r} command must be a non-empty string")
+        args = cfg.get("args", [])
+        if not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+            issues.append(f"example server {sid!r} args must be a list of strings")
+        if "idle_seconds" in cfg and not _positive_number(cfg["idle_seconds"]):
+            issues.append(f"example server {sid!r} idle_seconds must be a positive number")
+        if "sandbox_home" in cfg and not isinstance(cfg["sandbox_home"], bool):
+            issues.append(f"example server {sid!r} sandbox_home must be a boolean")
+        env = cfg.get("env", {})
+        if not isinstance(env, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in env.items()
+        ):
+            issues.append(f"example server {sid!r} env must map strings to strings")
+        if "cwd" in cfg and not isinstance(cfg["cwd"], str):
+            issues.append(f"example server {sid!r} cwd must be a string")
+    return issues
+
+
+def _check_markdown_links(root: Path, rel: Path, text: str) -> list[str]:
+    errors: list[str] = []
+    root_resolved = root.resolve()
+    pattern = re.compile(r"(?<!!)\[[^\]]*\]\(([^)]+)\)")
+    for match in pattern.finditer(text):
+        destination = match.group(1).strip()
+        if destination.startswith("<") and ">" in destination:
+            destination = destination[1:destination.index(">")]
+        else:
+            destination = destination.split(maxsplit=1)[0]
+        parsed = urlsplit(destination)
+        if parsed.scheme or parsed.netloc or destination.startswith("#"):
+            continue
+        relative_target = unquote(parsed.path)
+        if not relative_target:
+            continue
+        target = (root / rel.parent / relative_target).resolve()
+        try:
+            target.relative_to(root_resolved)
+        except ValueError:
+            errors.append(f"{rel.as_posix()}: relative Markdown link escapes repository: {destination}")
+            continue
+        if not target.exists():
+            errors.append(f"{rel.as_posix()}: broken relative Markdown link: {destination}")
+    return errors
+
+
 def check_repo(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
 
@@ -94,21 +182,83 @@ def check_repo(root: Path = ROOT) -> list[str]:
         if not (root / rel_str).is_file():
             errors.append(f"missing required file: {rel_str}")
 
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            errors.append(f"symlink is not permitted: {path.relative_to(root).as_posix()}")
+            continue
+        if not path.is_file():
+            continue
+        name = path.name.lower()
+        if name == ".env" or name.startswith(".env."):
+            errors.append(f"sensitive filename is not permitted: {path.relative_to(root).as_posix()}")
+        if path.suffix.lower() in {".pem", ".key"}:
+            errors.append(f"sensitive filename is not permitted: {path.relative_to(root).as_posix()}")
+
     pyproject_path = root / "pyproject.toml"
     if pyproject_path.is_file():
         data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-        deps = data.get("project", {}).get("dependencies", None)
+        project = data.get("project", {})
+        deps = project.get("dependencies", None)
         if deps != []:
             errors.append(f"pyproject.toml must declare zero runtime dependencies, got {deps!r}")
+        version_source = (
+            data.get("tool", {})
+            .get("setuptools", {})
+            .get("dynamic", {})
+            .get("version", {})
+            .get("attr")
+        )
+        expected_source = "mcp_standby_proxy._version.VERSION"
+        if "version" not in project.get("dynamic", []) or version_source != expected_source:
+            errors.append("pyproject.toml must source its dynamic version from mcp_standby_proxy._version.VERSION")
+        version_path = root / "src/mcp_standby_proxy/_version.py"
+        init_path = root / "src/mcp_standby_proxy/__init__.py"
+        if "version" in project:
+            errors.append("pyproject.toml must not duplicate a static project.version")
+        if version_path.is_file() and init_path.is_file():
+            version_text = version_path.read_text(encoding="utf-8")
+            match = re.search(
+                r'^VERSION\s*=\s*["\']([^"\']+)["\']',
+                version_text,
+                re.MULTILINE,
+            )
+            init_text = init_path.read_text(encoding="utf-8")
+            proxy_path = root / "src/mcp_standby_proxy/proxy.py"
+            proxy_text = proxy_path.read_text(encoding="utf-8") if proxy_path.is_file() else ""
+            if not match:
+                errors.append("version source must define VERSION as a string literal")
+            else:
+                version = match.group(1)
+                if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+                    errors.append("version source must use a semantic x.y.z version")
+                changelog_path = root / "CHANGELOG.md"
+                readme_path = root / "README.md"
+                changelog_text = (
+                    changelog_path.read_text(encoding="utf-8")
+                    if changelog_path.is_file()
+                    else ""
+                )
+                readme_text = (
+                    readme_path.read_text(encoding="utf-8")
+                    if readme_path.is_file()
+                    else ""
+                )
+                if f"## [{version}]" not in changelog_text:
+                    errors.append("CHANGELOG.md latest release heading must match the package version")
+                if f"mcp-standby-proxy=={version}" not in readme_text:
+                    errors.append("README.md release pin must match the package version")
+            if "from ._version import VERSION as __version__" not in init_text:
+                errors.append("__init__.py must import __version__ from the single version source")
+            if "from ._version import VERSION as PROXY_VERSION" not in proxy_text:
+                errors.append("proxy.py must import PROXY_VERSION from the single version source")
 
     example_path = root / "examples" / "mcp-standby.example.json"
     if example_path.is_file():
-        example = json.loads(example_path.read_text(encoding="utf-8"))
-        if not isinstance(example.get("servers"), dict) or not example["servers"]:
-            errors.append("examples/mcp-standby.example.json must define non-empty servers")
-        for sid, cfg in example.get("servers", {}).items():
-            if not isinstance(cfg, dict) or "command" not in cfg:
-                errors.append(f"example server {sid!r} must include a command")
+        try:
+            example = json.loads(example_path.read_text(encoding="utf-8"))
+            errors.extend(_validate_example_config(example))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"example config is not valid JSON: {exc}")
 
     checked = 0
     for path, rel in iter_repo_files(root):
@@ -132,6 +282,8 @@ def check_repo(root: Path = ROOT) -> list[str]:
             for label, pattern in BANNED_PATTERNS:
                 if pattern.search(line):
                     errors.append(f"{rel_posix}:{lineno}: matches {label}")
+        if path.suffix.lower() == ".md":
+            errors.extend(_check_markdown_links(root, rel, text))
 
     if not errors:
         print(f"hygiene check passed ({checked} files scanned, 0 issues)")

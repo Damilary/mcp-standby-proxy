@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-standby-proxy"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Zero-dependency Python stdio standby and idle-sleep proxy for MCP servers."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -40,3 +40,6 @@ mcp-standby-proxy = "mcp_standby_proxy.proxy:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "mcp_standby_proxy._version.VERSION" }

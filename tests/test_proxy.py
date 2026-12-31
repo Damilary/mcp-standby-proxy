@@ -5,20 +5,26 @@ from __future__ import annotations
 import io
 import json
 import os
-from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
-if SRC_DIR.is_dir() and str(SRC_DIR) not in sys.path:
+if (
+    os.environ.get("MCP_STANDBY_TEST_SRC") == "1"
+    and SRC_DIR.is_dir()
+    and str(SRC_DIR) not in sys.path
+):
     sys.path.insert(0, str(SRC_DIR))
 
-from mcp_standby_proxy import (  # noqa: E402
+from mcp_standby_proxy import (
     DEFAULT_CONFIG_ENV,
     DEFAULT_HOME_ENV,
     StandbyProxy,
@@ -29,6 +35,7 @@ from mcp_standby_proxy import (  # noqa: E402
     print_status,
     read_framed_message,
 )
+from mcp_standby_proxy.proxy import _windows_cmd_command_line
 
 PY = sys.executable
 
@@ -65,12 +72,15 @@ for raw in sys.stdin:
     elif method == "prompts/list":
         res = {"prompts": [{"name": "summary", "description": "Summary prompt"}]}
     elif method == "tools/call":
-        name = (msg.get("params") or {}).get("name")
+        params = msg.get("params")
+        name = params.get("name") if isinstance(params, dict) else None
         if name == "slow":
             time.sleep(2.0)
         payload = {
             "pid": os.getpid(),
             "ppid": os.getppid(),
+            "params": params,
+            "args": sys.argv[1:],
             "env": {
                 "HOME": os.environ.get("HOME"),
                 "USERPROFILE": os.environ.get("USERPROFILE"),
@@ -96,6 +106,39 @@ def send_rpc(proc: subprocess.Popen[bytes], req: dict[str, object]) -> dict[str,
         stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
         raise AssertionError(f"proxy closed stdout unexpectedly; stderr={stderr!r}")
     return json.loads(line)
+
+
+def send_lsp_rpc(proc: subprocess.Popen[bytes], req: dict[str, object]) -> dict[str, object]:
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(encode_message(req, "lsp"))
+    proc.stdin.flush()
+    response, mode = read_framed_message(proc.stdout)
+    if response is None:
+        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        raise AssertionError(f"proxy closed LSP stdout unexpectedly; stderr={stderr!r}")
+    if mode != "lsp":
+        raise AssertionError(f"expected LSP response, got {mode!r}")
+    return response
+
+
+def pid_is_running(pid: int) -> bool:
+    if os.name == "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            return stat_path.read_text().split()[2] != "Z"
+        except (OSError, IndexError):
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
 
 
 def wait_for_state(
@@ -142,8 +185,8 @@ def spawn_proxy(
 ) -> subprocess.Popen[bytes]:
     override_stmt = "" if idle_override is None else f"scfg['idle_seconds'] = {idle_override!r}; "
     runner = (
-        "import sys; "
-        f"sys.path.insert(0, {str(SRC_DIR)!r}); "
+        "import os, sys; "
+        f"sys.path.insert(0, {str(SRC_DIR)!r}) if os.environ.get('MCP_STANDBY_TEST_SRC') == '1' else None; "
         "from pathlib import Path; "
         "from mcp_standby_proxy import StandbyProxy, load_config; "
         f"scfg = dict(load_config({str(cfg_path)!r})['servers'][{server_id!r}]); "
@@ -180,7 +223,7 @@ class McpStandbyProxyTests(unittest.TestCase):
             "servers": {
                 f"svc-{i}": {
                     "priority": "always_on" if i == 0 else "ondemand",
-                    "idle_seconds": 0 if i == 0 else 0.6,
+                    "idle_seconds": 0.6,
                     "sandbox_home": i == 2,
                     "command": PY,
                     "args": ["-I", "-B", str(self.dummy_path)],
@@ -357,10 +400,12 @@ class McpStandbyProxyTests(unittest.TestCase):
             self.assertEqual(st_still_up["pid"], initial_pid)
             self.assertEqual(st_still_up["wake_count"], 1)
         finally:
-            if proc.stdin is not None:
-                proc.stdin.close()
-            proc.wait(timeout=5)
-            close_proc(proc)
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                proc.wait(timeout=5)
+            finally:
+                close_proc(proc)
 
         st_stopped = wait_for_state(
             state_path, lambda s: s.get("status") == "stopped" and s.get("pid") is None
@@ -414,15 +459,16 @@ class McpStandbyProxyTests(unittest.TestCase):
 
         body = json.dumps(msg).encode("utf-8")
         with_extra_hdr = (
-            f"Content-Length: {len(body)}\r\n"
-            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n"
+            "cOnTeNt-TyPe: application/vscode-jsonrpc; charset=utf-8\r\n"
+            f"content-length: {len(body)}\r\n\r\n"
         ).encode("ascii") + body
         parsed_hdr, mode_hdr = read_framed_message(io.BytesIO(with_extra_hdr))
         self.assertEqual(mode_hdr, "lsp")
         self.assertEqual(parsed_hdr, msg)
 
         truncated = f"Content-Length: {len(body) + 10}\r\n\r\n".encode("ascii") + body
-        self.assertEqual(read_framed_message(io.BytesIO(truncated)), (None, None))
+        with self.assertRaises(ValueError):
+            read_framed_message(io.BytesIO(truncated))
         self.assertEqual(read_framed_message(io.BytesIO(b"")), (None, None))
 
         jsonl_encoded = encode_message(msg, "jsonl")
@@ -471,7 +517,7 @@ class McpStandbyProxyTests(unittest.TestCase):
             env=env,
             check=True,
         )
-        self.assertIn("mcp-standby-proxy 0.1.0", ver.stdout)
+        self.assertIn("mcp-standby-proxy 0.1.1", ver.stdout)
 
         st_run = subprocess.run(
             [PY, "-m", "mcp_standby_proxy", "--status"],
@@ -517,12 +563,528 @@ class McpStandbyProxyTests(unittest.TestCase):
         finally:
             close_proc(proc)
 
+    def test_windows_cmd_command_line_quotes_paths_and_args_with_spaces(self) -> None:
+        command = _windows_cmd_command_line(
+            [
+                r"C:\Program Files\Node\npx.cmd",
+                "-y",
+                "@scope/server with spaces",
+                r"C:\Build Space\Workspace\A Workspace",
+            ],
+            r"C:\Windows\System32\cmd.exe",
+        )
+        self.assertIsInstance(command, str)
+        self.assertTrue(command.startswith(r'C:\Windows\System32\cmd.exe /d /s /c "'))
+        self.assertIn(r'"C:\Program Files\Node\npx.cmd"', command)
+        self.assertIn(r'"@scope/server with spaces"', command)
+        self.assertIn(r'"C:\Build Space\Workspace\A Workspace"', command)
+        self.assertNotIn(chr(92) + chr(34), command)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows cmd.exe")
+    def test_windows_cmd_integration_with_spaced_shim_and_arguments(self) -> None:
+        spaced = self.base / "directory with spaces"
+        spaced.mkdir()
+        child = spaced / "child server.py"
+        child.write_text(
+            "import json,sys\n"
+            "for line in sys.stdin:\n"
+            " msg=json.loads(line); mid=msg.get('id'); method=msg.get('method')\n"
+            " if mid is None: continue\n"
+            " result={'serverInfo':{'name':'windows shim'}} if method=='initialize' else "
+            "{'content':[{'type':'text','text':json.dumps({'args':sys.argv[1:]})}]}\n"
+            " print(json.dumps({'jsonrpc':'2.0','id':mid,'result':result}),flush=True)\n",
+            encoding="utf-8",
+        )
+        shim = spaced / "node shim.cmd"
+        shim.write_text(
+            "@echo off\r\n"
+            f'"{sys.executable}" "{child}" %*\r\n',
+            encoding="utf-8",
+        )
+        config = {
+            "servers": {
+                "windows-shim": {
+                    "priority": "ondemand",
+                    "idle_seconds": 30,
+                    "command": str(shim),
+                    "args": ["argument with spaces"],
+                }
+            }
+        }
+        cfg_path = self.base / "windows config.json"
+        cfg_path.write_text(json.dumps(config), encoding="utf-8")
+        proc = spawn_proxy("windows-shim", cfg_path, self.home_dir, idle_override=30)
+        try:
+            response = send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "echo"},
+                },
+            )
+            payload = json.loads(response["result"]["content"][0]["text"])
+            self.assertEqual(payload["args"], ["argument with spaces"])
+        finally:
+            close_proc(proc)
+
+    def test_in_flight_request_prevents_idle_reap(self) -> None:
+        state_path = self.home_dir / "state" / "svc-9.state.json"
+        proc = spawn_proxy("svc-9", self.cfg_path, self.home_dir, idle_override=0.3)
+        result: dict[str, object] = {}
+
+        def do_slow_call() -> None:
+            result.update(
+                send_rpc(
+                    proc,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 90,
+                        "method": "tools/call",
+                        "params": {"name": "slow"},
+                    },
+                )
+            )
+
+        worker = threading.Thread(target=do_slow_call)
+        try:
+            worker.start()
+            time.sleep(0.6)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "running")
+            self.assertIsNotNone(state["pid"])
+            worker.join(timeout=4)
+            self.assertFalse(worker.is_alive())
+            self.assertIn("result", result)
+            slept = wait_for_state(
+                state_path,
+                lambda current: current.get("status") == "sleeping",
+                timeout=4,
+            )
+            self.assertIsNone(slept["pid"])
+        finally:
+            if worker.is_alive():
+                worker.join(timeout=1)
+            close_proc(proc)
+
+    def test_child_reader_noise_crash_fails_pending_call_fast(self) -> None:
+        script = self.base / "noisy child.py"
+        script.write_text(
+            "import json,os,sys\n"
+            "for line in sys.stdin:\n"
+            " msg=json.loads(line); mid=msg.get('id'); method=msg.get('method')\n"
+            " if mid is None: continue\n"
+            " if method=='initialize': result={'serverInfo':{'name':'noisy'}}; "
+            " print(json.dumps({'jsonrpc':'2.0','id':mid,'result':result}),flush=True)\n"
+            " else: print('not-json noise',flush=True); os._exit(3)\n",
+            encoding="utf-8",
+        )
+        config = {
+            "servers": {
+                "noisy": {
+                    "priority": "ondemand",
+                    "idle_seconds": 30,
+                    "command": PY,
+                    "args": ["-I", "-B", str(script)],
+                }
+            }
+        }
+        cfg_path = self.base / "noisy.json"
+        cfg_path.write_text(json.dumps(config), encoding="utf-8")
+        proc = spawn_proxy("noisy", cfg_path, self.home_dir, request_timeout=5)
+        try:
+            started = time.monotonic()
+            response = send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "tools/call",
+                    "params": {"name": "crash"},
+                },
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(response["error"]["code"], -32000)
+            self.assertLess(elapsed, 2.0)
+            self.assertIn("child reader failed", proc.stderr.readline().decode("utf-8"))
+        finally:
+            close_proc(proc)
+
+    def test_failed_initialize_returns_error_and_never_marks_running(self) -> None:
+        script = self.base / "failed initialize.py"
+        calls = self.base / "initialize calls.txt"
+        script.write_text(
+            "import json,sys\n"
+            f"calls={str(calls)!r}\n"
+            "for line in sys.stdin:\n"
+            " msg=json.loads(line); method=msg.get('method'); mid=msg.get('id')\n"
+            " with open(calls,'a',encoding='utf-8') as out: out.write(str(method)+'\\n')\n"
+            " if mid is None: continue\n"
+            " print(json.dumps({'jsonrpc':'2.0','id':mid,'error':{'code':-32603,'message':'initialization rejected'}}),flush=True)\n",
+            encoding="utf-8",
+        )
+        config = {
+            "servers": {
+                "init-fail": {
+                    "priority": "ondemand",
+                    "idle_seconds": 30,
+                    "command": PY,
+                    "args": ["-I", "-B", str(script)],
+                }
+            }
+        }
+        cfg_path = self.base / "init-fail.json"
+        cfg_path.write_text(json.dumps(config), encoding="utf-8")
+        state_path = self.home_dir / "state" / "init-fail.state.json"
+        proc = spawn_proxy("init-fail", cfg_path, self.home_dir)
+        try:
+            response = send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 92,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05"},
+                },
+            )
+            self.assertEqual(response["id"], 92)
+            self.assertEqual(response["error"]["code"], -32603)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "stopped")
+            self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), ["initialize"])
+        finally:
+            close_proc(proc)
+
+    def test_child_initiated_request_is_rejected_and_ids_are_remapped(self) -> None:
+        script = self.base / "server initiated.py"
+        script.write_text(
+            "import json,sys\n"
+            "for line in sys.stdin:\n"
+            " msg=json.loads(line); method=msg.get('method'); mid=msg.get('id')\n"
+            " if mid is None: continue\n"
+            " if method=='initialize': result={'serverInfo':{'name':'initiator'}}\n"
+            " elif method=='tools/call':\n"
+            "  print(json.dumps({'jsonrpc':'2.0','id':mid,'method':'sampling/createMessage','params':{}}),flush=True)\n"
+            "  child_response=json.loads(sys.stdin.readline())\n"
+            "  result={'content':[{'type':'text','text':json.dumps({'child_error':child_response.get('error',{}).get('code')})}]}\n"
+            " else: result={}\n"
+            " print(json.dumps({'jsonrpc':'2.0','id':mid,'result':result}),flush=True)\n",
+            encoding="utf-8",
+        )
+        config = {
+            "servers": {
+                "initiator": {
+                    "priority": "ondemand",
+                    "idle_seconds": 30,
+                    "command": PY,
+                    "args": ["-I", "-B", str(script)],
+                }
+            }
+        }
+        cfg_path = self.base / "initiator.json"
+        cfg_path.write_text(json.dumps(config), encoding="utf-8")
+        proc = spawn_proxy("initiator", cfg_path, self.home_dir)
+        try:
+            response = send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": "__standby_init__",
+                    "method": "tools/call",
+                    "params": {"name": "echo"},
+                },
+            )
+            self.assertEqual(response["id"], "__standby_init__")
+            payload = json.loads(response["result"]["content"][0]["text"])
+            self.assertEqual(payload["child_error"], -32601)
+        finally:
+            close_proc(proc)
+
+    def test_lsp_content_length_end_to_end_and_invalid_lengths(self) -> None:
+        proc = spawn_proxy("svc-10", self.cfg_path, self.home_dir)
+        try:
+            response = send_lsp_rpc(
+                proc,
+                {"jsonrpc": "2.0", "id": 100, "method": "ping"},
+            )
+            self.assertEqual(response, {"jsonrpc": "2.0", "id": 100, "result": {}})
+            child_response = send_lsp_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {"name": "echo_info", "arguments": {}},
+                },
+            )
+            child_payload = json.loads(
+                child_response["result"]["content"][0]["text"]
+            )
+            self.assertEqual(child_response["id"], 101)
+            self.assertEqual(child_payload["params"]["name"], "echo_info")
+        finally:
+            close_proc(proc)
+
+        for frame in (
+            b"Content-Length: -1\r\n\r\n",
+            b"Content-Length: nope\r\n\r\n",
+            b"Content-Type: application/json\r\n\r\n",
+            f"Content-Length: {16 * 1024 * 1024 + 1}\r\n\r\n".encode(),
+        ):
+            with self.subTest(frame=frame[:50]), self.assertRaises(ValueError):
+                read_framed_message(io.BytesIO(frame))
+
+        # Invalid non-object JSON passed to serve is returned as a JSON-RPC parse error.
+        bad_proc = spawn_proxy("svc-11", self.cfg_path, self.home_dir)
+        try:
+            assert bad_proc.stdin is not None and bad_proc.stdout is not None
+            bad_proc.stdin.write(b"[]\n")
+            bad_proc.stdin.flush()
+            response_line = bad_proc.stdout.readline()
+            response = json.loads(response_line)
+            self.assertEqual(response["error"]["code"], -32700)
+        finally:
+            close_proc(bad_proc)
+
+    def test_refresh_is_stripped_and_non_dict_params_do_not_crash(self) -> None:
+        proc = spawn_proxy("svc-12", self.cfg_path, self.home_dir, idle_override=30)
+        try:
+            refreshed = send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 120,
+                    "method": "tools/call",
+                    "params": {"name": "echo", "_refresh": True, "value": 1},
+                },
+            )
+            params = json.loads(refreshed["result"]["content"][0]["text"])["params"]
+            self.assertEqual(params, {"name": "echo", "value": 1})
+
+            non_dict = send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 121,
+                    "method": "tools/call",
+                    "params": ["not", "an", "object"],
+                },
+            )
+            params = json.loads(non_dict["result"]["content"][0]["text"])["params"]
+            self.assertEqual(params, ["not", "an", "object"])
+        finally:
+            close_proc(proc)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file mode assertions only")
+    def test_state_cache_and_sandbox_directories_use_private_permissions(self) -> None:
+        proxy = StandbyProxy(
+            "private-mode",
+            {"command": PY, "sandbox_home": True},
+            cache_dir=self.home_dir / "cache",
+            state_dir=self.home_dir / "state",
+            sandbox_root=self.home_dir / "sandboxes",
+        )
+        proxy._write_state("standby")
+        proxy._save_cache()
+        proxy._build_child_env()
+        for directory in (
+            self.home_dir / "cache",
+            self.home_dir / "state",
+            self.home_dir / "sandboxes",
+            self.home_dir / "sandboxes" / "private-mode",
+            self.home_dir / "sandboxes" / "private-mode" / ".config",
+            self.home_dir / "sandboxes" / "private-mode" / ".cache",
+        ):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        for file_path in (proxy.cache_path, proxy.state_path):
+            self.assertEqual(file_path.stat().st_mode & 0o777, 0o600)
+
+    def test_invalid_config_values_and_windows_reserved_server_ids(self) -> None:
+        base = {"command": PY, "args": [], "priority": "ondemand", "idle_seconds": 10}
+        invalid_servers = [
+            {**base, "priority": "sometimes"},
+            {**base, "args": "not a list"},
+            {**base, "args": ["valid", 3]},
+            {**base, "idle_seconds": True},
+            {**base, "idle_seconds": 0},
+            {**base, "idle_seconds": -1},
+        ]
+        for server_cfg in invalid_servers:
+            cfg_path = self.base / f"invalid-{len(list(self.base.glob('invalid-*.json')))}.json"
+            cfg_path.write_text(json.dumps({"servers": {"service": server_cfg}}), encoding="utf-8")
+            with self.subTest(server_cfg=server_cfg), self.assertRaises((ValueError, TypeError)):
+                load_config(cfg_path)
+
+        for server_id in (
+            "CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9",
+            "LPT1", "lpt9", "CON.txt", "name.",
+        ):
+            with self.subTest(server_id=server_id), self.assertRaises(ValueError):
+                StandbyProxy(
+                        server_id,
+                        {"command": PY},
+                        cache_dir=self.home_dir / "cache",
+                        state_dir=self.home_dir / "state",
+                    )
+
+    def test_corrupt_cache_recovers_on_next_successful_initialize(self) -> None:
+        cache_path = self.home_dir / "cache" / "svc-13.json"
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text("{broken", encoding="utf-8")
+        proc = spawn_proxy("svc-13", self.cfg_path, self.home_dir)
+        try:
+            response = send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 130,
+                    "method": "tools/call",
+                    "params": {"name": "echo"},
+                },
+            )
+            self.assertIn("result", response)
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertIn("initialize", cache)
+        finally:
+            close_proc(proc)
+
+    def test_grandchild_process_tree_is_reaped(self) -> None:
+        script = self.base / "grandchild parent.py"
+        script.write_text(
+            "import json,subprocess,sys,time\n"
+            "grandchild=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\n"
+            "for line in sys.stdin:\n"
+            " msg=json.loads(line); mid=msg.get('id'); method=msg.get('method')\n"
+            " if mid is None: continue\n"
+            " result={'serverInfo':{'name':'tree'}} if method=='initialize' else "
+            "{'content':[{'type':'text','text':str(grandchild.pid)}]}\n"
+            " print(json.dumps({'jsonrpc':'2.0','id':mid,'result':result}),flush=True)\n",
+            encoding="utf-8",
+        )
+        config = {
+            "servers": {
+                "tree": {
+                    "priority": "ondemand",
+                    "idle_seconds": 0.3,
+                    "command": PY,
+                    "args": ["-I", "-B", str(script)],
+                }
+            }
+        }
+        cfg_path = self.base / "tree.json"
+        cfg_path.write_text(json.dumps(config), encoding="utf-8")
+        proc = spawn_proxy("tree", cfg_path, self.home_dir, idle_override=0.3)
+        try:
+            response = send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 140,
+                    "method": "tools/call",
+                    "params": {"name": "tree"},
+                },
+            )
+            grandchild_pid = int(response["result"]["content"][0]["text"])
+            wait_for_state(
+                self.home_dir / "state" / "tree.state.json",
+                lambda current: current.get("status") == "sleeping",
+                timeout=6,
+            )
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and pid_is_running(grandchild_pid):
+                time.sleep(0.05)
+            self.assertFalse(pid_is_running(grandchild_pid))
+        finally:
+            close_proc(proc)
+
+    def test_installed_console_script_smoke_and_real_roundtrip(self) -> None:
+        script_path = shutil.which("mcp-standby-proxy")
+        if not script_path:
+            self.skipTest("installed console script is not available in this environment")
+
+        for args in (["--version"], ["--help"]):
+            completed = subprocess.run(
+                [script_path, *args],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue(completed.stdout.strip())
+
+        cli_script = self.base / "console child.py"
+        cli_script.write_text(
+            "import json,sys\n"
+            "for line in sys.stdin:\n"
+            " msg=json.loads(line); mid=msg.get('id'); method=msg.get('method')\n"
+            " if mid is None: continue\n"
+            " result={'serverInfo':{'name':'installed wheel'}} if method=='initialize' else "
+            "{'content':[{'type':'text','text':'wheel-roundtrip-ok'}]}\n"
+            " print(json.dumps({'jsonrpc':'2.0','id':mid,'result':result}),flush=True)\n",
+            encoding="utf-8",
+        )
+        config = {
+            "servers": {
+                "console": {
+                    "priority": "ondemand",
+                    "idle_seconds": 30,
+                    "command": PY,
+                    "args": ["-I", "-B", str(cli_script)],
+                }
+            }
+        }
+        cfg_path = self.base / "console.json"
+        cfg_path.write_text(json.dumps(config), encoding="utf-8")
+        env = os.environ.copy()
+        env[DEFAULT_CONFIG_ENV] = str(cfg_path)
+        env[DEFAULT_HOME_ENV] = str(self.home_dir)
+        status = subprocess.run(
+            [script_path, "--status"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        self.assertEqual(json.loads(status.stdout)["total"], 1)
+
+        proc = subprocess.Popen(
+            [
+                script_path,
+                "--server",
+                "console",
+                "--config",
+                str(cfg_path),
+                "--home",
+                str(self.home_dir),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            response = send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 150,
+                    "method": "tools/call",
+                    "params": {"name": "echo"},
+                },
+            )
+            self.assertEqual(
+                response["result"]["content"][0]["text"],
+                "wheel-roundtrip-ok",
+            )
+        finally:
+            close_proc(proc)
+
     def test_repo_hygiene_check_passes(self) -> None:
         checker = REPO_ROOT / "scripts" / "check_repo.py"
         if not checker.is_file():
             self.skipTest("scripts/check_repo.py not present outside source checkout")
         result = subprocess.run(
             [PY, str(checker)],
+            check=False,
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,

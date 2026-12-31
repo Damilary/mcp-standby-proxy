@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format follows Keep a Changelog (https://keepachangelog.com/en/1.1.0/) and Semantic Versioning (https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-31
+
+### Fixed
+
+- Resolve bare Windows executables and launch command shims with space-safe command-line quoting.
+- Fail pending requests promptly when child output parsing or process startup fails.
+- Isolate client request IDs from internal child requests and reject unsupported server-initiated requests.
+- Harden Content-Length framing, configuration validation, status liveness, and state/cache permissions.
+- Verify installed wheels from tests copied outside the source checkout.
+
+### Changed
+
+- Single-source the package version and expand CI, repository hygiene checks, and protocol tests.
+- Document sandbox environment boundaries and synchronous notification limitations.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added
