@@ -26,6 +26,8 @@ Servers marked `"priority": "always_on"` start immediately and skip idle reaping
 
 ## Installation
 
+This PR targets package version `0.1.1`. Pin `mcp-standby-proxy==0.1.1` after the v0.1.1 release is published; this PR does not create a tag or release.
+
 Install from a local checkout or built wheel:
 
 ```bash
@@ -102,12 +104,16 @@ Start from [examples/mcp-standby.example.json](examples/mcp-standby.example.json
 | `command` | required | Executable to launch for the child MCP server. On Windows, `.cmd` and `.bat` shims run through `cmd.exe /d /s /c`. |
 | `args` | `[]` | Argument list passed to `command`. |
 | `priority` | `"ondemand"` | Use `"ondemand"` for lazy wake and idle sleep, or `"always_on"` to keep the child running for the session. |
-| `idle_seconds` | `default_idle_seconds` (`240`) | Inactivity period before stopping an idle on-demand child. Set to `0` to disable idle sleep. |
-| `sandbox_home` | `false` | When `true`, creates `<home>/sandboxes/<server_id>` (with `.config` and `.cache`) and redirects `USERPROFILE`, `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` there. |
+| `idle_seconds` | `default_idle_seconds` (`240`) | Positive inactivity period before stopping an idle on-demand child. Use `priority: "always_on"` to disable idle reaping. |
+| `sandbox_home` | `false` | When `true`, creates `<home>/sandboxes/<server_id>` (with `.config` and `.cache`) and redirects `USERPROFILE`, `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` there. It does not redirect `APPDATA`, `LOCALAPPDATA`, or `XDG_DATA_HOME`. |
 | `env` | `{}` | Extra environment variables merged after `sandbox_home` redirection. |
 | `cwd` | inherited | Working directory for the child process. |
 
-Server IDs must match `[A-Za-z0-9][A-Za-z0-9_.-]*` so cache, state, and sandbox paths cannot escape their parent directories.
+Server IDs must match `[A-Za-z0-9][A-Za-z0-9_.-]*`, cannot end in a dot, and cannot use Windows reserved device names (including names with extensions) so cache, state, and sandbox paths remain portable and confined.
+
+On POSIX, state, cache, and sandbox directories are created with owner-only permissions, and JSON files are written with owner-only permissions. The `sandbox_home` setting is environment redirection, not an OS security boundary: it does not redirect `APPDATA`, `LOCALAPPDATA`, or `XDG_DATA_HOME`.
+
+Windows `.cmd` and `.bat` commands run through `cmd.exe /d /s /c`. Arguments containing `&`, `|`, `%`, or `^` pass through that command processor and may be interpreted as shell syntax. Do not place untrusted values in such arguments.
 
 ## Client wiring
 
@@ -138,7 +144,8 @@ The command prints JSON containing each server's priority, idle timeout, state (
 
 ## Limitations
 
-- On-demand servers lose in-memory session state when reaped for inactivity. Set `priority` to `"always_on"` or `idle_seconds` to `0` for servers that must keep open sockets or in-memory state between infrequent calls.
+- Request forwarding is synchronous and has head-of-line blocking: one slow child response holds later requests on the same stdio channel. Non-initialization client notifications are currently dropped. Async multiplexing is deferred to `0.2.0`.
+- On-demand servers lose in-memory session state when reaped for inactivity. Set `priority` to `"always_on"` for servers that must keep open sockets or in-memory state between infrequent calls.
 - Because cached `tools/list`, `resources/list`, and `prompts/list` responses persist on disk, tool schema changes on an upgraded server are picked up after sending `"_refresh": true` in request `params` or deleting `<home>/cache/<server_id>.json`.
 - Each proxy process manages one configured server ID over stdio, matching how MCP clients launch stdio servers.
 

@@ -1,5 +1,6 @@
 """Priority-tiered MCP stdio standby and idle-sleep proxy."""
 
+from ._version import VERSION as __version__
 from .proxy import (
     DEFAULT_CONFIG_ENV,
     DEFAULT_HOME_ENV,
@@ -14,8 +15,6 @@ from .proxy import (
     print_status,
     read_framed_message,
 )
-
-__version__ = "0.1.0"
 
 __all__ = [
     "DEFAULT_CONFIG_ENV",

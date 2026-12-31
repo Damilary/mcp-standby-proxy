@@ -15,6 +15,7 @@ jobs:
   verify:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -27,39 +28,77 @@ jobs:
             python-version: "3.14"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install build frontend
-        run: python -m pip install --upgrade pip build
+      - name: Install build and lint tools
+        run: python -m pip install --upgrade pip build ruff
+
+      - name: Check PR diff whitespace
+        shell: bash
+        run: |
+          if [ -n "${GITHUB_BASE_REF:-}" ]; then
+            BASE_REF="origin/$GITHUB_BASE_REF"
+          else
+            BASE_REF="origin/main"
+          fi
+          git diff --check "$BASE_REF...HEAD"
+
+      - name: Run Ruff
+        run: ruff check .
 
       - name: Run repository hygiene check
         run: python scripts/check_repo.py
 
       - name: Run unit tests from source tree
         env:
-          PYTHONPATH: src
+          MCP_STANDBY_TEST_SRC: "1"
         run: python -m unittest discover -s tests -v
 
       - name: Build sdist and wheel
         run: python -m build
 
-      - name: Verify built wheel in isolated venv
+      - name: Verify installed wheel outside checkout
         shell: bash
         run: |
-          python -m venv .test-venv
-          if [ -f .test-venv/Scripts/python.exe ]; then
-            VPY=".test-venv/Scripts/python.exe"
-            VSCRIPTS=".test-venv/Scripts"
+          set -euo pipefail
+          TEST_TMP="$(mktemp -d)"
+          python -m venv "$TEST_TMP/venv"
+          if [ -f "$TEST_TMP/venv/Scripts/python.exe" ]; then
+            VPY="$TEST_TMP/venv/Scripts/python.exe"
+            VSCRIPTS="$TEST_TMP/venv/Scripts"
+            CLI="$TEST_TMP/venv/Scripts/mcp-standby-proxy.exe"
           else
-            VPY=".test-venv/bin/python"
-            VSCRIPTS=".test-venv/bin"
+            VPY="$TEST_TMP/venv/bin/python"
+            VSCRIPTS="$TEST_TMP/venv/bin"
+            CLI="$TEST_TMP/venv/bin/mcp-standby-proxy"
           fi
-          "$VPY" -m pip install --no-deps dist/*.whl
-          "$VPY" -m mcp_standby_proxy --version
-          "$VPY" -m mcp_standby_proxy --help
-          "$VSCRIPTS/mcp-standby-proxy" --version
+          "$VPY" -m pip install --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
+          "$VPY" -m pip check
+          export PATH="$VSCRIPTS:$PATH"
+          "$CLI" --version
+          "$CLI" --help
+          cat > "$TEST_TMP/config.json" <<'JSON'
+          {
+            "schema_version": 1,
+            "default_idle_seconds": 240,
+            "servers": {
+              "smoke": {
+                "priority": "ondemand",
+                "idle_seconds": 240,
+                "command": "python",
+                "args": ["-c", "import json,sys; [print(json.dumps({'jsonrpc':'2.0','id':m.get('id'),'result':{}}),flush=True) for m in map(json.loads,sys.stdin) if m.get('method') == 'initialize']"]
+              }
+            }
+          }
+          JSON
+          MCP_STANDBY_CONFIG="$TEST_TMP/config.json" MCP_STANDBY_HOME="$TEST_TMP/home" "$CLI" --status
+          cp -R "$GITHUB_WORKSPACE/tests" "$TEST_TMP/tests"
+          cd "$TEST_TMP"
+          unset MCP_STANDBY_TEST_SRC || true
           "$VPY" -m unittest discover -s tests -v
