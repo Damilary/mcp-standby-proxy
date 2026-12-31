@@ -70,6 +70,7 @@ for raw in sys.stdin:
             time.sleep(2.0)
         payload = {
             "pid": os.getpid(),
+            "ppid": os.getppid(),
             "env": {
                 "HOME": os.environ.get("HOME"),
                 "USERPROFILE": os.environ.get("USERPROFILE"),
@@ -244,10 +245,14 @@ class McpStandbyProxyTests(unittest.TestCase):
                     "params": {"name": "echo_info", "arguments": {}},
                 },
             )
-            pid_1 = json.loads(call_1["result"]["content"][0]["text"])["pid"]
+            call_1_payload = json.loads(call_1["result"]["content"][0]["text"])
+            pid_1 = call_1_payload["pid"]
+            ppid_1 = call_1_payload["ppid"]
             st_run = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(st_run["wake_count"], 1)
-            self.assertEqual(st_run["pid"], pid_1)
+            # On Windows inside a venv, sys.executable is a redirector shim whose
+            # child is the base interpreter, so the child's ppid matches proc.pid.
+            self.assertIn(st_run["pid"], (pid_1, ppid_1))
 
             st_sleep = wait_for_state(
                 state_path, lambda s: s.get("status") == "sleeping" and s.get("pid") is None
