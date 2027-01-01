@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import io
 import json
 import os
@@ -124,11 +123,7 @@ def send_lsp_rpc(proc: subprocess.Popen[bytes], req: dict[str, object]) -> dict[
 
 def pid_is_running(pid: int) -> bool:
     if os.name == "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except OSError:
-            return False
+        return _pid_is_running(pid)
     stat_path = Path(f"/proc/{pid}/stat")
     if stat_path.exists():
         try:
@@ -518,7 +513,7 @@ class McpStandbyProxyTests(unittest.TestCase):
             env=env,
             check=True,
         )
-        self.assertIn("mcp-standby-proxy 0.1.1", ver.stdout)
+        self.assertIn("mcp-standby-proxy 0.2.0", ver.stdout)
 
         st_run = subprocess.run(
             [PY, "-m", "mcp_standby_proxy", "--status"],
@@ -564,12 +559,15 @@ class McpStandbyProxyTests(unittest.TestCase):
         finally:
             close_proc(proc)
 
-    def test_windows_pid_liveness_treats_einval_as_dead(self) -> None:
-        windows_os = mock.Mock()
-        windows_os.name = "nt"
-        windows_os.kill.side_effect = OSError(errno.EINVAL, "Invalid argument")
-        with mock.patch("mcp_standby_proxy.proxy.os", windows_os):
-            self.assertFalse(_pid_is_running(12345))
+    @unittest.skipUnless(os.name == "nt", "requires Windows process handles")
+    def test_windows_pid_liveness_does_not_stop_child(self) -> None:
+        proc = subprocess.Popen([PY, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertTrue(_pid_is_running(proc.pid))
+            self.assertIsNone(proc.poll())
+        finally:
+            close_proc(proc)
+        self.assertFalse(_pid_is_running(proc.pid))
 
     def test_windows_cmd_command_line_quotes_paths_and_args_with_spaces(self) -> None:
         command = _windows_cmd_command_line(
@@ -658,7 +656,8 @@ class McpStandbyProxyTests(unittest.TestCase):
         worker = threading.Thread(target=do_slow_call)
         try:
             worker.start()
-            time.sleep(0.6)
+            wait_for_state(state_path, lambda state: state.get("status") == "running")
+            time.sleep(0.45)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(state["status"], "running")
             self.assertIsNotNone(state["pid"])

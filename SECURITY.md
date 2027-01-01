@@ -24,3 +24,4 @@ Include:
 - Windows `.cmd` and `.bat` commands execute through `cmd.exe /d /s /c`. Arguments containing `&`, `|`, `%`, or `^` pass through the command processor and may be interpreted as shell syntax. Avoid passing untrusted values in such arguments.
 - Server IDs are validated against `[A-Za-z0-9][A-Za-z0-9_.-]*`, cannot end in a dot, and reject Windows reserved device names to prevent path traversal and cross-platform path ambiguity when creating cache, state, and sandbox directories.
 - On POSIX, created state, cache, and sandbox directories use mode `0o700`, and JSON state/cache files use mode `0o600`.
+- Child notifications are opt-in and may contain child-provided data. Static replay roots disclose local paths to the configured child; do not opt in for an untrusted child. The proxy never relays child sampling or elicitation requests and does not replay tool calls after errors or restarts.
