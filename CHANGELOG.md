@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format follows Keep a Changelog (https://keepachangelog.com/en/1.1.0/) and Semantic Versioning (https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+- Add soft/hard idle windows, subscription and handle warmth, and stateful on-demand warnings.
+- Re-initialize each generation and optionally restore explicit static file roots and logging level; never replay tool calls.
+- Multiplex bounded live requests, remap cancellation, and allowlist child notifications with progress correlation and cache invalidation.
+- Bound both framing formats and use non-destructive Windows status checks. Verify across Linux, macOS, and Windows in CI.
+
 ## [0.1.1] - 2026-12-31
 
 ### Fixed

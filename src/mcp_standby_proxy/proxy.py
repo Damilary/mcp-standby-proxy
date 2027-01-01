@@ -21,11 +21,21 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from ._version import VERSION as PROXY_VERSION
+from .session import (
+    CHANGE_NOTIFICATIONS,
+    MAX_PENDING,
+    IdlePolicy,
+    ReplayContext,
+    WarmState,
+    strings,
+)
+from .session import positive_number as _positive_number
 
 DEFAULT_CONFIG_ENV = "MCP_STANDBY_CONFIG"
 DEFAULT_HOME_ENV = "MCP_STANDBY_HOME"
@@ -34,6 +44,7 @@ DISCOVERY_METHODS = ("initialize", "tools/list", "resources/list", "prompts/list
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 MAX_FRAME_BYTES = 16 * 1024 * 1024
+CRLF = bytes((13, 10))
 WINDOWS_RESERVED_IDS = {
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),
@@ -55,16 +66,9 @@ def _valid_server_id(server_id: str) -> bool:
     return server_id.split(".", 1)[0].upper() not in WINDOWS_RESERVED_IDS
 
 
-def _positive_number(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a positive number")
-    number = float(value)
-    if not math.isfinite(number) or number <= 0:
-        raise ValueError(f"{name} must be a positive number")
-    return number
-
-
-def _validate_server_config(server_id: str, server_cfg: Any) -> None:
+def _validate_server_config(
+    server_id: str, server_cfg: Any, default_idle: float = DEFAULT_IDLE_SECONDS
+) -> None:
     if not _valid_server_id(server_id):
         raise ValueError(f"invalid server id: {server_id!r}")
     if not isinstance(server_cfg, dict):
@@ -82,6 +86,7 @@ def _validate_server_config(server_id: str, server_cfg: Any) -> None:
         _positive_number(server_cfg["idle_seconds"], f"server {server_id!r} idle_seconds")
     if "sandbox_home" in server_cfg and not isinstance(server_cfg["sandbox_home"], bool):
         raise ValueError(f"server {server_id!r} sandbox_home must be a boolean")
+    IdlePolicy.from_config(server_cfg, default_idle)
     env = server_cfg.get("env", {})
     if not isinstance(env, dict) or any(not isinstance(k, str) for k in env):
         raise ValueError(f"server {server_id!r} env must be an object with string keys")
@@ -96,6 +101,8 @@ def _ensure_private_dir(path: Path) -> None:
 def _pid_is_running(pid: Any) -> bool:
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
+    if os.name == "nt":
+        return _windows_pid_is_running(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -103,13 +110,31 @@ def _pid_is_running(pid: Any) -> bool:
     except PermissionError:
         return True
     except OSError as exc:
-        if exc.errno == errno.ESRCH:
-            return False
-        return not (
-            os.name == "nt"
-            and (exc.errno == errno.EINVAL or getattr(exc, "winerror", None) == 87)
-        )
+        return exc.errno != errno.ESRCH
     return True
+
+
+def _windows_pid_is_running(pid: int) -> bool:
+    # Windows os.kill(pid, 0) can terminate a process; only request wait access.
+    import ctypes
+    from ctypes import wintypes
+
+    if pid > 0xFFFFFFFF:
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: possibly live
+    try:
+        return kernel.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0: exited
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def _windows_cmd_command_line(cmd: list[str], comspec: str = "cmd.exe") -> str:
@@ -157,9 +182,9 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> dict[str, 
     if not isinstance(servers, dict):
         raise TypeError("config 'servers' must be a JSON object")
     for server_id, server_cfg in servers.items():
-        _validate_server_config(server_id, server_cfg)
-        if "idle_seconds" not in server_cfg and "default_idle_seconds" in data:
-            _positive_number(data["default_idle_seconds"], "default_idle_seconds")
+        _validate_server_config(
+            server_id, server_cfg, data.get("default_idle_seconds", DEFAULT_IDLE_SECONDS)
+        )
     data["servers"] = servers
     return data
 
@@ -175,7 +200,15 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             handle.write("\n")
         if os.name != "nt":
             tmp.chmod(0o600)
-        tmp.replace(path)
+        for attempt in range(4):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 3:
+                    raise
+                # Windows readers and endpoint scanners can briefly deny replacement.
+                time.sleep(0.025 * (attempt + 1))
     except OSError:
         try:
             tmp.unlink(missing_ok=True)
@@ -184,71 +217,63 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _decode_json_object(payload: bytes | str) -> dict[str, Any]:
-    value = json.loads(payload)
+def _reject_constant(_: str) -> Any:
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        return _reject_constant(value)
+    return number
+
+
+def _decode_json_object(payload: str) -> dict[str, Any]:
+    value = json.loads(payload, parse_constant=_reject_constant, parse_float=_finite_float)
     if not isinstance(value, dict):
         raise TypeError("JSON-RPC payload must be an object")
     return value
 
 
 def read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str | None]:
-    """Read newline-delimited JSON or LSP Content-Length framed JSON-RPC."""
+    """Read one bounded newline JSON or Content-Length frame from a buffered stream."""
     while True:
-        raw = stream.readline()
+        raw = stream.readline(MAX_FRAME_BYTES + 2)
         if not raw:
             return None, None
+        if len(raw) > MAX_FRAME_BYTES + 1 or not raw.endswith(b"\n"):
+            raise ValueError("oversized or truncated line")
         text = raw.decode("utf-8", errors="strict")
         stripped = text.strip()
         if not stripped:
             continue
         if stripped.startswith("{") or ":" not in stripped:
             return _decode_json_object(stripped), "jsonl"
-
-        first_header = stripped.split(":", 1)[0].strip()
-        if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", first_header):
-            return _decode_json_object(stripped), "jsonl"
-
         headers: dict[str, str] = {}
-        header_lines = [text]
-        total_header_bytes = len(raw)
+        remaining = 8192
         while True:
-            line = stream.readline()
-            if not line:
-                raise ValueError("incomplete Content-Length headers")
-            total_header_bytes += len(line)
-            if total_header_bytes > 8192:
+            remaining -= len(raw)
+            if remaining < 0:
                 raise ValueError("Content-Length headers are too large")
-            if line in (b"\r\n", b"\n"):
+            if raw in (CRLF, b"\n"):
                 break
-            header_text = line.decode("ascii", errors="strict").strip()
-            if ":" not in header_text:
+            header = raw.rstrip(CRLF).decode("ascii", errors="strict")
+            key, sep, value = header.partition(":")
+            if not sep or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key):
                 raise ValueError("malformed Content-Length header")
-            key, value = header_text.split(":", 1)
-            normalized_key = key.strip().lower()
-            if not normalized_key:
-                raise ValueError("malformed Content-Length header")
-            if normalized_key in headers:
-                raise ValueError(f"duplicate {normalized_key} header")
-            headers[normalized_key] = value.strip()
-
-        first = header_lines[0].strip()
-        if ":" not in first:
-            raise ValueError("invalid JSON-RPC message")
-        key, value = first.split(":", 1)
-        normalized_key = key.strip().lower()
-        if normalized_key in headers:
-            raise ValueError(f"duplicate {normalized_key} header")
-        headers[normalized_key] = value.strip()
-
-        raw_length = headers.get("content-length")
-        if raw_length is None:
-            raise ValueError("missing Content-Length header")
-        try:
-            length = int(raw_length, 10)
-        except ValueError as exc:
-            raise ValueError("Content-Length must be an integer") from exc
-        if length < 0 or length > MAX_FRAME_BYTES:
-            raise ValueError(f"Content-Length must be between 0 and {MAX_FRAME_BYTES}")
+            key = key.lower()
+            if key in headers:
+                raise ValueError("duplicate Content-Length frame header")
+            headers[key] = value.strip()
+            raw = stream.readline(remaining + 1)
+            if not raw.endswith(b"\n"):
+                raise ValueError("oversized or incomplete Content-Length headers")
+        size = headers.get("content-length", "")
+        if not re.fullmatch(r"[0-9]{1,8}", size):
+            raise ValueError("invalid Content-Length")
+        length = int(size)
+        if not 0 < length <= MAX_FRAME_BYTES:
+            raise ValueError("Content-Length outside frame limits")
         body = stream.read(length)
         if len(body) != length:
             raise ValueError("truncated Content-Length body")
@@ -256,10 +281,80 @@ def read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str | 
 
 
 def encode_message(msg: dict[str, Any], mode: str) -> bytes:
-    payload = json.dumps(msg, separators=(",", ":")).encode("utf-8")
+    payload = json.dumps(msg, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(payload) > MAX_FRAME_BYTES:
+        raise ValueError("JSON-RPC message exceeds frame limit")
     if mode == "lsp":
-        return f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+        return f"Content-Length: {len(payload)}".encode("ascii") + CRLF * 2 + payload
     return payload + b"\n"
+
+
+def _valid_rpc_id(value: Any) -> bool:
+    return type(value) is int or (isinstance(value, str) and len(value) <= 4096)
+
+
+def _error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+def _response(msg: dict[str, Any]) -> bool:
+    if ("result" in msg) == ("error" in msg):
+        return False
+    if "error" in msg:
+        err = msg["error"]
+        return isinstance(err, dict) and type(err.get("code")) is int and isinstance(err.get("message"), str)
+    return True
+
+
+class _Frames:
+    """Bound output memory and reserve control slots against notification floods."""
+
+    def __init__(self) -> None:
+        self.items: queue.Queue[tuple[bytes, str | None]] = queue.Queue(64)
+        self.lock = threading.Lock()
+        self.size = 0
+
+    def put(self, frame: bytes, child_id: str | None = None, *, optional: bool = False) -> bool:
+        with self.lock:
+            if (self.items.qsize() >= (16 if optional else 63)
+                    or self.size + len(frame) > (MAX_FRAME_BYTES if optional else 3 * MAX_FRAME_BYTES)):
+                return False
+            self.items.put_nowait((frame, child_id))
+            self.size += len(frame)
+            return True
+
+    def stop(self) -> None:
+        with self.lock:
+            if self.items.qsize() < 64:
+                self.items.put_nowait((b"", None))
+
+    def get(self) -> tuple[bytes, str | None]:
+        item = self.items.get()
+        with self.lock:
+            self.size -= len(item[0])
+        return item
+
+
+def _write_frame(stream: BinaryIO, frame: bytes) -> None:
+    # FileIO can write a short frame. One writer keeps frames from interleaving.
+    view = memoryview(frame)
+    while view:
+        written = stream.write(view)
+        if not written:
+            raise OSError("stdio write made no progress")
+        view = view[written:]
+    stream.flush()
+
+
+@dataclass
+class _Pending:
+    client_id: Any
+    method: str
+    deadline: float
+    facts: dict[str, Any]
+    progress: Any = None
+    cache_revision: int | None = None
+    internal: queue.Queue[dict[str, Any]] | None = None
 
 
 class StandbyProxy:
@@ -284,12 +379,12 @@ class StandbyProxy:
         self.server_id = server_id
         self.cfg = server_cfg
         self.priority = server_cfg.get("priority", "ondemand")
-        self.idle_seconds = _positive_number(
-            server_cfg.get("idle_seconds", DEFAULT_IDLE_SECONDS), "idle_seconds"
-        )
-        self.poll_interval = float(poll_interval)
-        self.request_timeout = float(request_timeout)
-        self.init_timeout = float(init_timeout)
+        self.idle = IdlePolicy.from_config(server_cfg, DEFAULT_IDLE_SECONDS)
+        self.idle_seconds = self.idle.soft
+        self.notification_methods = strings(server_cfg, "forward_notifications")
+        self.poll_interval = _positive_number(poll_interval, "poll_interval")
+        self.request_timeout = _positive_number(request_timeout, "request_timeout")
+        self.init_timeout = _positive_number(init_timeout, "init_timeout")
         self.cache_dir = Path(cache_dir)
         self.state_dir = Path(state_dir)
         self.sandbox_root = (
@@ -307,16 +402,23 @@ class StandbyProxy:
         self._err_stream = err_stream
 
         self.cache: dict[str, Any] = self._load_cache()
-        self.stdout_lock = threading.Lock()
         self.child_lock = threading.RLock()
         self.child: subprocess.Popen[bytes] | None = None
-        self.child_reader: threading.Thread | None = None
+        self.child_frames: _Frames | None = None
+        self.child_ready = False
+        self.child_notifications_ready = False
+        self.warm = WarmState()
         self.client_mode = "jsonl"
-        self.pending: dict[Any, queue.Queue[dict[str, Any]]] = {}
+        self.client_frames = _Frames()
+        self.client_ready = False
+        self.client_initialized = False
+        self.client_protocol: str | None = None
+        self.replay = ReplayContext()
+        self.pending: dict[str, _Pending] = {}
+        self.cache_revision = 0
         self._request_sequence = 0
-        self.in_flight = 0
         self.last_activity = time.monotonic()
-        self.init_params: Any | None = None
+        self.init_params: dict[str, Any] | None = None
         self.wake_count = 0
         self.last_wake_utc: str | None = None
         self.last_sleep_utc: str | None = None
@@ -354,6 +456,8 @@ class StandbyProxy:
             "server_id": self.server_id,
             "priority": self.priority,
             "idle_seconds": self.idle_seconds,
+            "hard_idle_seconds": self.idle.hard,
+            "stateful": self.idle.stateful,
             "status": status,
             "pid": proc.pid if proc is not None and proc.poll() is None else None,
             "wake_count": self.wake_count,
@@ -367,12 +471,25 @@ class StandbyProxy:
         except OSError:
             pass
 
-    def _send_to_client(self, msg: dict[str, Any]) -> None:
-        out = self._out_stream if self._out_stream is not None else sys.stdout.buffer
-        raw = encode_message(msg, self.client_mode)
-        with self.stdout_lock:
-            out.write(raw)
-            out.flush()
+    def _send_to_client(self, msg: dict[str, Any], *, optional: bool = False) -> None:
+        try:
+            frame = encode_message(msg, self.client_mode)
+        except (ValueError, RecursionError):
+            if optional:
+                return
+            frame = encode_message(_error(msg.get("id"), -32000, "Response exceeds framing limits"),
+                                   self.client_mode)
+        if not self.client_frames.put(frame, optional=optional) and not optional:
+            self._log_error("client output backlog exceeded; closing child session")
+            self.stop_event.set()
+
+    def _client_writer(self) -> None:
+        out = self._out_stream if self._out_stream is not None else sys.stdout.buffer.raw
+        try:
+            while (frame := self.client_frames.get()[0]):
+                _write_frame(out, frame)
+        except (OSError, ValueError):
+            self.stop_event.set()
 
     def _build_child_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -396,6 +513,16 @@ class StandbyProxy:
             if proc is None:
                 return
             self.child = None
+            self.child_ready = False
+            self.child_notifications_ready = False
+            # Fail pending requests before waiting on operating-system teardown.
+            # The child lock still prevents a new generation from starting early.
+            for child_id, pending in list(self.pending.items()):
+                failure = _error(pending.client_id, -32000, f"Child stopped ({reason})")
+                self._finish_locked(child_id, failure)
+            frames, self.child_frames = self.child_frames, None
+            if frames is not None:
+                frames.stop()
             pid = proc.pid
             if proc.poll() is None:
                 try:
@@ -432,90 +559,154 @@ class StandbyProxy:
                         proc.wait(timeout=5)
                     except (OSError, subprocess.SubprocessError):
                         pass
-            for pipe in (proc.stdin, proc.stdout):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
-            for req_id, pending_queue in list(self.pending.items()):
-                try:
-                    pending_queue.put_nowait(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {"code": -32000, "message": f"Child stopped ({reason})"},
-                        }
-                    )
-                except queue.Full:
-                    pass
-            self.pending.clear()
+            # Reader and writer own the pipes; closing them here can deadlock on pipe I/O.
             self.last_sleep_utc = utc_now()
             self._write_state("sleeping" if reason == "idle" else "stopped")
+            for child_id, pending in list(self.pending.items()):
+                self._finish_locked(child_id, _error(pending.client_id, -32000, f"Child stopped ({reason})"))
 
-    def _send_child_response_locked(self, proc: subprocess.Popen[bytes], msg: dict[str, Any]) -> None:
-        if proc.stdin is None or proc.poll() is not None:
-            return
+    def _queue_child_locked(self, msg: dict[str, Any], child_id: str | None = None) -> bool:
+        if self.child_frames is None:
+            return False
         try:
-            proc.stdin.write(encode_message(msg, "jsonl"))
-            proc.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            self._log_error(f"child response write failed for {self.server_id}: {exc}")
+            frame = encode_message(msg, "jsonl")
+        except (ValueError, RecursionError):
+            return False
+        return self.child_frames.put(frame, child_id)
+
+    def _child_writer(self, proc: subprocess.Popen[bytes], frames: _Frames) -> None:
+        assert proc.stdin is not None
+        try:
+            while True:
+                frame, child_id = frames.get()
+                with self.child_lock:
+                    if not frame or self.child is not proc:
+                        return
+                    if child_id is not None:
+                        pending = self.pending.get(child_id)
+                        if pending is None or time.monotonic() >= pending.deadline:
+                            continue
+                _write_frame(proc.stdin.raw, frame)
+        except (OSError, ValueError):
+            with self.child_lock:
+                if self.child is proc:
+                    self._kill_child_tree("writer exited")
+        finally:
+            proc.stdin.close()
+
+    def _finish_locked(self, child_id: str, msg: dict[str, Any]) -> None:
+        pending = self.pending.pop(child_id)
+        response = {"jsonrpc": "2.0", "id": pending.client_id}
+        response.update({key: msg[key] for key in ("result", "error") if key in msg})
+        if pending.internal is not None:
+            pending.internal.put_nowait(response)
+            return
+        self.last_activity = time.monotonic()
+        if "result" in response:
+            method = pending.method
+            if pending.cache_revision is not None and pending.cache_revision == self.cache_revision:
+                self.cache[method] = response["result"]
+                self._save_cache()
+            self.warm.observe(self.idle, method, pending.facts, response["result"])
+        self._send_to_client(response)
+
+    def _timeout_locked(self, child_id: str, pending: _Pending) -> None:
+        # A timed-out mutation may still have taken effect. Be conservative about warmth.
+        self.warm.observe(self.idle, pending.method, pending.facts, None)
+        if self.idle.keep_warm and pending.method == "resources/unsubscribe":
+            self.warm.uncertain = True
+        self._finish_locked(child_id, _error(pending.client_id, -32003, "Child MCP timed out"))
+
+    def _child_request_locked(self, msg: dict[str, Any]) -> None:
+        msg_id, method = msg["id"], msg["method"]
+        if method == "roots/list" and self.replay.roots is not None:
+            reply = {"jsonrpc": "2.0", "id": msg_id, "result": {"roots": self.replay.roots}}
+        else:
+            reply = _error(msg_id, -32601, "Server-initiated MCP requests are not supported")
+        if not self._queue_child_locked(reply):
+            self._kill_child_tree("child output backlog")
+
+    def _child_notification_locked(self, method: str, params: Any) -> None:
+        invalidated = CHANGE_NOTIFICATIONS.get(method)
+        if invalidated is not None:
+            self.cache_revision += 1
+            if self.cache.pop(invalidated, None) is not None:
+                self._save_cache()
+        if not self.child_notifications_ready or not self.client_ready or method not in self.notification_methods:
+            return
+        if not isinstance(params, dict):
+            return
+        if method == "notifications/progress":
+            token = params.get("progressToken")
+            if not _valid_rpc_id(token) or not any(
+                pending.internal is None and pending.progress == token for pending in self.pending.values()
+            ):
+                return
+        self._send_to_client({"jsonrpc": "2.0", "method": method, "params": params}, optional=True)
 
     def _child_reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stdout is not None
         try:
-            while not self.stop_event.is_set() and proc.stdout is not None:
+            while not self.stop_event.is_set():
                 msg, _ = read_framed_message(proc.stdout)
                 if msg is None:
                     break
-                msg_id = msg.get("id")
+                if msg.get("jsonrpc") != "2.0":
+                    continue
+                msg_id, method = msg.get("id"), msg.get("method")
                 with self.child_lock:
-                    if msg_id is not None and "method" in msg:
-                        # The proxy does not expose child-initiated requests to clients yet.
-                        self._send_child_response_locked(
-                            proc,
-                            {
-                                "jsonrpc": "2.0",
-                                "id": msg_id,
-                                "error": {
-                                    "code": -32601,
-                                    "message": "Server-initiated MCP requests are not supported",
-                                },
-                            },
-                        )
-                        continue
-                    pending_queue = self.pending.pop(msg_id, None) if msg_id is not None else None
-                if pending_queue is not None:
-                    pending_queue.put(msg)
-                elif msg_id is None:
-                    self._send_to_client(msg)
-        except Exception as exc:  # noqa: BLE001 - log unexpected reader failures and drain pending calls
-            self._log_error(
-                f"child reader failed for {self.server_id}: {type(exc).__name__}: {exc}"
-            )
+                    if self.child is not proc:
+                        return
+                    if isinstance(method, str):
+                        if "id" not in msg:
+                            self._child_notification_locked(method, msg.get("params", {}))
+                        elif _valid_rpc_id(msg_id):
+                            self._child_request_locked(msg)
+                    elif "method" not in msg and isinstance(msg_id, str) and _response(msg):
+                        pending = self.pending.get(msg_id)
+                        if pending is not None:
+                            if time.monotonic() >= pending.deadline:
+                                self._timeout_locked(msg_id, pending)
+                            else:
+                                self._finish_locked(msg_id, msg)
+        except (OSError, ValueError, TypeError, RecursionError):
+            self._log_error(f"child reader failed for {self.server_id} (I/O or invalid frame)")
         finally:
             with self.child_lock:
-                for req_id, pending_queue in list(self.pending.items()):
-                    try:
-                        pending_queue.put_nowait(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": -32000,
-                                    "message": "Child reader stopped before a response arrived",
-                                },
-                            }
-                        )
-                    except queue.Full:
-                        pass
-                self.pending.clear()
-                if not self.stop_event.is_set() and self.child is proc:
-                    self._kill_child_tree(reason="reader exited")
+                if self.child is proc:
+                    self._kill_child_tree("reader exited")
+            proc.stdout.close()
 
-    def _ensure_child_locked(self) -> subprocess.Popen[bytes]:
-        if self.child is not None and self.child.poll() is None:
-            return self.child
+    def _internal_rpc_locked(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        child_id = self._next_id_locked()
+        result: queue.Queue[dict[str, Any]] = queue.Queue(1)
+        self.pending[child_id] = _Pending(None, method, time.monotonic() + self.init_timeout, {},
+                                          internal=result)
+        if not self._queue_child_locked({"jsonrpc": "2.0", "id": child_id,
+                                         "method": method, "params": params}, child_id):
+            self.pending.pop(child_id)
+            return _error(None, -32002, "Child input unavailable")
+        # Only the input owner starts a generation; the reader can finish the handshake.
+        self.child_lock.release()
+        try:
+            return result.get(timeout=self.init_timeout)
+        except queue.Empty:
+            return _error(None, -32003, "Child initialization timed out")
+        finally:
+            self.child_lock.acquire()
+            self.pending.pop(child_id, None)
+
+    def _next_id_locked(self) -> str:
+        self._request_sequence += 1
+        return f"__standby_request_{self._request_sequence}__"
+
+    def _ensure_child_locked(self) -> None:
+        if self.child_ready and self.child is not None and self.child.poll() is None:
+            return
+        if self.child is not None:
+            self._kill_child_tree("child exited")
+        if self.stop_event.is_set():
+            raise ChildInitializationError(_error(None, -32000, "Proxy stopped"))
         cmd = [str(self.cfg["command"]), *self.cfg.get("args", [])]
         resolved = shutil.which(cmd[0])
         if resolved:
@@ -540,240 +731,243 @@ class StandbyProxy:
         self.child = proc
         self.wake_count += 1
         self.last_wake_utc = utc_now()
-        self.child_reader = threading.Thread(
-            target=self._child_reader_loop, args=(proc,), daemon=True
-        )
-        self.child_reader.start()
+        frames = self.child_frames = _Frames()
+        self.warm = WarmState()
+        threading.Thread(target=self._child_writer, args=(proc, frames), daemon=True).start()
+        threading.Thread(target=self._child_reader_loop, args=(proc,), daemon=True).start()
 
-        init_req = {
-            "jsonrpc": "2.0",
-            "id": "__standby_init__",
-            "method": "initialize",
-            "params": self.init_params
-            if self.init_params is not None
-            else {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "mcp-standby-proxy", "version": PROXY_VERSION},
-            },
+        params = dict(self.init_params) if self.init_params is not None else {
+            "protocolVersion": "2024-11-05",
+            "clientInfo": {"name": "mcp-standby-proxy", "version": PROXY_VERSION},
         }
-        init_resp = self._forward_sync_locked(init_req, timeout=self.init_timeout)
-        if "result" not in init_resp:
-            self._kill_child_tree(reason="initialize failed")
-            raise ChildInitializationError(init_resp)
-        self.cache["initialize"] = init_resp["result"]
+        # The proxy terminates the client capability boundary, not just the transport.
+        params["capabilities"] = {"roots": {"listChanged": False}} if self.replay.roots is not None else {}
+        response = self._internal_rpc_locked("initialize", params)
+        result = response.get("result")
+        if not isinstance(result, dict) or self.child is not proc:
+            self._kill_child_tree("initialize failed")
+            raise ChildInitializationError(response if "error" in response else
+                                           _error(None, -32000, "Invalid child initialize response"))
+        if self.client_protocol is not None and result.get("protocolVersion") != self.client_protocol:
+            self._kill_child_tree("protocol changed")
+            raise ChildInitializationError(_error(None, -32000, "Child protocol changed; reconnect client"))
+        if not self._queue_child_locked({"jsonrpc": "2.0", "method": "notifications/initialized"}):
+            self._kill_child_tree("initialize failed")
+            raise ChildInitializationError(_error(None, -32002, "Child initialization write unavailable"))
+        self.child_notifications_ready = True
+        if self.replay.log_level is not None:
+            capabilities = result.get("capabilities")
+            if not isinstance(capabilities, dict) or "logging" not in capabilities:
+                self._kill_child_tree("reconnect settings unsupported")
+                raise ChildInitializationError(_error(None, -32000, "Child does not advertise logging"))
+            configured = self._internal_rpc_locked("logging/setLevel", {"level": self.replay.log_level})
+            if "result" not in configured or self.child is not proc:
+                self._kill_child_tree("reconnect settings failed")
+                raise ChildInitializationError(_error(None, -32000, "Child rejected reconnect settings"))
+        self.cache["initialize"] = result
         self._save_cache()
-        self._send_child_notification_locked(
-            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
-        )
+        self.child_ready = True
+        self.last_activity = time.monotonic()
         self._write_state("running")
-        return proc
-
-    def _send_child_notification_locked(self, msg: dict[str, Any]) -> None:
-        proc = self.child
-        if proc is None or proc.poll() is not None or proc.stdin is None:
-            return
-        try:
-            proc.stdin.write(encode_message(msg, "jsonl"))
-            proc.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            self._log_error(f"child notification write failed for {self.server_id}: {exc}")
-
-    def _forward_sync_locked(
-        self, req: dict[str, Any], timeout: float | None = None
-    ) -> dict[str, Any]:
-        proc = self.child
-        if proc is None or proc.poll() is not None or proc.stdin is None:
-            return {
-                "jsonrpc": "2.0",
-                "id": req.get("id"),
-                "error": {"code": -32001, "message": "Child unavailable"},
-            }
-        wait_timeout = self.request_timeout if timeout is None else timeout
-        client_id = req.get("id")
-        self._request_sequence += 1
-        child_id = f"__standby_request_{self._request_sequence}__"
-        child_req = dict(req)
-        child_req["id"] = child_id
-        pending_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
-        self.pending[child_id] = pending_queue
-        try:
-            proc.stdin.write(encode_message(child_req, "jsonl"))
-            proc.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            self.pending.pop(child_id, None)
-            return {
-                "jsonrpc": "2.0",
-                "id": client_id,
-                "error": {"code": -32002, "message": str(exc)},
-            }
-        self.child_lock.release()
-        try:
-            response = pending_queue.get(timeout=wait_timeout)
-            response = dict(response)
-            response["id"] = client_id
-            return response
-        except queue.Empty:
-            with self.child_lock:
-                self.pending.pop(child_id, None)
-            return {
-                "jsonrpc": "2.0",
-                "id": client_id,
-                "error": {"code": -32003, "message": "Child MCP timed out"},
-            }
-        finally:
-            self.child_lock.acquire()
 
     def _watchdog_loop(self) -> None:
-        while not self.stop_event.wait(self.poll_interval):
-            if self.priority == "always_on" or self.idle_seconds <= 0:
-                continue
+        while not self.stop_event.wait(min(self.poll_interval, self.request_timeout)):
             with self.child_lock:
-                if (
-                    self.child is not None
-                    and self.in_flight == 0
-                    and (time.monotonic() - self.last_activity) >= self.idle_seconds
-                ):
-                    self._kill_child_tree(reason="idle")
+                # EOF can be delayed by inherited output handles after the parent exits.
+                if self.child is not None and self.child.poll() is not None:
+                    self._kill_child_tree("child exited")
+                    continue
+                now = time.monotonic()
+                for child_id, pending in list(self.pending.items()):
+                    if now >= pending.deadline:
+                        self._timeout_locked(child_id, pending)
+                if (self.priority == "ondemand" and self.child_ready and not self.pending
+                        and self.idle.should_reap(now - self.last_activity, self.warm.warm)):
+                    self._kill_child_tree("idle")
+        self._kill_child_tree("shutdown")
+
+    def _client_notification_locked(self, method: str, params: Any) -> None:
+        if method == "notifications/initialized" and self.client_initialized:
+            self.client_ready = True
+        elif method == "notifications/cancelled" and isinstance(params, dict):
+            req_id = params.get("requestId")
+            if _valid_rpc_id(req_id):
+                for child_id, pending in self.pending.items():
+                    if pending.internal is None and pending.client_id == req_id and pending.method != "initialize":
+                        self._queue_child_locked({"jsonrpc": "2.0", "method": method,
+                                                  "params": {"requestId": child_id}})
+                        break
+
+    def _set_initialize_locked(self, params: Any) -> bool:
+        """Accept an explicit, session-local declaration before the first init only."""
+        if self.client_initialized:
+            return True
+        if params is not None and not isinstance(params, dict):
+            return False
+        data = params or {}
+        protocol = data.get("protocolVersion", "2024-11-05")
+        info = data.get("clientInfo", {"name": "mcp-standby-proxy", "version": PROXY_VERSION})
+        if not isinstance(protocol, str) or len(protocol) > 32 or not isinstance(info, dict):
+            return False
+        identity = {key: info.get(key) for key in ("name", "version")}
+        if any(not isinstance(value, str) or not value or len(value) > 256 for value in identity.values()):
+            return False
+        replay = ReplayContext()
+        if "_standbyReplay" in data:
+            if not self.cfg.get("replay_context"):
+                return False
+            try:
+                replay = ReplayContext.parse(data["_standbyReplay"])
+            except ValueError:
+                return False
+        self.replay = replay
+        self.init_params = {"protocolVersion": protocol, "clientInfo": identity}
+        return True
+
+    def _reply_initialize_locked(self, msg_id: Any) -> None:
+        result = self.cache["initialize"]
+        protocol = result.get("protocolVersion")
+        if isinstance(protocol, str):
+            self.client_protocol = protocol
+        self.client_initialized = True
+        self._send_to_client({"jsonrpc": "2.0", "id": msg_id, "result": result})
 
     def handle_message(self, msg: dict[str, Any]) -> None:
-        method = msg.get("method")
-        msg_id = msg.get("id")
-        params = msg.get("params")
-        params_for_child = dict(params) if isinstance(params, dict) else params
-        force_live = bool(params.get("_refresh")) if isinstance(params, dict) else False
-        if isinstance(params_for_child, dict):
-            params_for_child.pop("_refresh", None)
-        if method == "initialize":
-            self.init_params = params_for_child
-
-        if msg_id is None:
-            if method == "notifications/initialized":
-                with self.child_lock:
-                    proc = self.child
-                if proc is not None and proc.poll() is None:
-                    with self.child_lock:
-                        self._send_child_notification_locked(msg)
+        method, msg_id, params = msg.get("method"), msg.get("id"), msg.get("params")
+        if msg.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method:
+            self._send_to_client(_error(msg_id if _valid_rpc_id(msg_id) else None, -32600, "Invalid request"))
             return
-
-        if method == "ping":
-            self._send_to_client({"jsonrpc": "2.0", "id": msg_id, "result": {}})
-            return
-
-        if (
-            self.priority == "ondemand"
-            and not force_live
-            and method in DISCOVERY_METHODS
-            and method in self.cache
-        ):
+        if "id" not in msg:
             with self.child_lock:
-                proc = self.child
-            if proc is not None and proc.poll() is None:
-                status = "running"
-            elif self.last_sleep_utc:
-                status = "sleeping"
-            else:
-                status = "standby"
-            self._write_state(status)
-            self._send_to_client(
-                {"jsonrpc": "2.0", "id": msg_id, "result": self.cache[method]}
-            )
+                self._client_notification_locked(method, params)
             return
-
-        response: dict[str, Any]
+        if not _valid_rpc_id(msg_id):
+            self._send_to_client(_error(None, -32600, "Invalid request ID"))
+            return
+        force_live = False
+        if isinstance(params, dict):
+            params = dict(params)
+            force_live = params.pop("_refresh", False) is True
         with self.child_lock:
-            self.in_flight += 1
-            self.last_activity = time.monotonic()
+            if any(item.client_id == msg_id for item in self.pending.values()):
+                # Do not emit another reply with the ID of a live request.
+                self._send_to_client(_error(None, -32600, "Duplicate active request ID"))
+                return
+            if method == "ping":
+                self._send_to_client({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+                return
+            if force_live and self.pending:
+                self._send_to_client(_error(msg_id, -32004, "Refresh requires an idle child"))
+                return
+            if method == "initialize" and not self.client_initialized and self.pending:
+                self._send_to_client(_error(msg_id, -32004, "Initialize requires an idle child"))
+                return
+            if method == "initialize" and not self._set_initialize_locked(params):
+                self._send_to_client(_error(msg_id, -32602, "Invalid or disabled initialize replay declaration"))
+                return
+            can_cache = method in DISCOVERY_METHODS and (method == "initialize" or params in (None, {}))
+            cached = self.cache.get(method)
+            if method == "initialize" and isinstance(cached, dict):
+                offered = (self.init_params or {}).get("protocolVersion")
+                wrong_protocol = isinstance(offered, str) and cached.get("protocolVersion") != offered
+                if not self.client_initialized and self.child_ready and (wrong_protocol or self.replay != ReplayContext()):
+                    self._kill_child_tree("client initialize")
+                elif not force_live and (self.child_ready or (
+                    self.priority == "ondemand" and not wrong_protocol
+                )):
+                    self._reply_initialize_locked(msg_id)
+                    return
+            elif (self.priority == "ondemand" and not force_live and can_cache and isinstance(cached, dict)):
+                self._send_to_client({"jsonrpc": "2.0", "id": msg_id, "result": cached})
+                return
+            if len(self.pending) >= MAX_PENDING:
+                self._send_to_client(_error(msg_id, -32004, "Too many in-flight requests"))
+                return
+            if force_live:
+                self._kill_child_tree("refresh")
+                if can_cache and method != "initialize":
+                    self.cache.pop(method, None)
+                    self._save_cache()
             try:
-                proc = self.child
-                was_live = proc is not None and proc.poll() is None
-                if method == "initialize" and was_live and not force_live:
-                    if "initialize" in self.cache:
-                        response = {
-                            "jsonrpc": "2.0",
-                            "id": msg_id,
-                            "result": self.cache["initialize"],
-                        }
-                    else:
-                        response = {
-                            "jsonrpc": "2.0",
-                            "id": msg_id,
-                            "error": {
-                                "code": -32600,
-                                "message": "Child is already initialized",
-                            },
-                        }
-                else:
-                    if force_live and was_live:
-                        self._kill_child_tree(reason="refresh")
-                    try:
-                        self._ensure_child_locked()
-                    except ChildInitializationError as exc:
-                        response = dict(exc.response)
-                        response["id"] = msg_id
-                    except OSError as exc:
-                        response = {
-                            "jsonrpc": "2.0",
-                            "id": msg_id,
-                            "error": {"code": -32001, "message": str(exc)},
-                        }
-                    else:
-                        if method == "initialize":
-                            response = {
-                                "jsonrpc": "2.0",
-                                "id": msg_id,
-                                "result": self.cache["initialize"],
-                            }
-                        else:
-                            child_msg = dict(msg)
-                            if "params" in msg:
-                                child_msg["params"] = params_for_child
-                            response = self._forward_sync_locked(child_msg)
-                            if method in DISCOVERY_METHODS and "result" in response:
-                                self.cache[method] = response["result"]
-                                self._save_cache()
-            finally:
-                self.last_activity = time.monotonic()
-                self.in_flight -= 1
-        self._send_to_client(response)
+                self._ensure_child_locked()
+            except ChildInitializationError as exc:
+                self._send_to_client(dict(exc.response, id=msg_id))
+                return
+            except (OSError, ValueError):
+                self._send_to_client(_error(msg_id, -32001, "Child could not start"))
+                return
+            if method == "initialize":
+                self._reply_initialize_locked(msg_id)
+                return
+            self._dispatch_locked(msg_id, method, params, can_cache)
+
+    def _dispatch_locked(self, msg_id: Any, method: str, params: Any, can_cache: bool) -> None:
+        facts: dict[str, Any] = {}
+        progress = None
+        if isinstance(params, dict):
+            facts = {key: params[key] for key in ("name", "uri")
+                     if isinstance(params.get(key), str) and len(params[key]) <= 4096}
+            meta = params.get("_meta")
+            if isinstance(meta, dict) and _valid_rpc_id(meta.get("progressToken")):
+                progress = meta["progressToken"]
+        if self.idle.keep_warm and method in ("resources/subscribe", "resources/unsubscribe") and any(
+            item.method in ("resources/subscribe", "resources/unsubscribe")
+            and item.facts.get("uri") == facts.get("uri") for item in self.pending.values()
+        ):
+            # Response order alone cannot determine which operation the child applied last.
+            self.warm.uncertain = True
+        child_id = self._next_id_locked()
+        self.pending[child_id] = _Pending(msg_id, method, time.monotonic() + self.request_timeout,
+                                          facts, progress, self.cache_revision if can_cache else None)
+        forwarded = {"jsonrpc": "2.0", "id": child_id, "method": method}
+        if params is not None:
+            forwarded["params"] = params
+        if not self._queue_child_locked(forwarded, child_id):
+            self.pending.pop(child_id)
+            self._send_to_client(_error(msg_id, -32002, "Child input backlog or frame limit"))
+        else:
+            self.last_activity = time.monotonic()
 
     def serve(self) -> None:
         in_stream = self._in_stream if self._in_stream is not None else sys.stdin.buffer
+        writer = threading.Thread(target=self._client_writer, daemon=True)
+        writer.start()
         self._write_state("standby")
-        if self.priority == "always_on":
-            with self.child_lock:
-                try:
-                    self._ensure_child_locked()
-                except ChildInitializationError as exc:
-                    self._log_error(
-                        f"always-on child initialize failed for {self.server_id}: "
-                        f"{exc.response.get('error', {})}"
-                    )
-                except OSError as exc:
-                    self._log_error(f"always-on child could not start for {self.server_id}: {exc}")
+        if self.priority == "ondemand" and self.idle.stateful:
+            self._log_error(f"warning: {self.server_id} is stateful + ondemand; reaping loses child RAM; "
+                            "use always_on when uninterrupted state matters")
         self.watchdog = threading.Thread(target=self._watchdog_loop, daemon=True)
         self.watchdog.start()
         try:
+            if self.priority == "always_on":
+                with self.child_lock:
+                    try:
+                        self._ensure_child_locked()
+                    except (ChildInitializationError, OSError, ValueError):
+                        self._log_error(f"always-on child could not initialize for {self.server_id}")
+            mode_seen = False
             while not self.stop_event.is_set():
                 try:
                     msg, mode = read_framed_message(in_stream)
-                except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
-                    self._send_to_client(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": None,
-                            "error": {"code": -32700, "message": "Parse error"},
-                        }
-                    )
+                except (OSError, ValueError, TypeError, RecursionError):
+                    self._send_to_client(_error(None, -32700, "Parse error"))
                     break
                 if msg is None:
                     break
-                if mode:
-                    self.client_mode = mode
+                if not mode_seen:
+                    self.client_mode = mode or "jsonl"
+                    mode_seen = True
+                elif mode != self.client_mode:
+                    self._send_to_client(_error(None, -32700, "Client framing mode changed"))
+                    break
                 self.handle_message(msg)
         finally:
-            self.stop_event.set()
-            self._kill_child_tree(reason="eof")
+            with self.child_lock:
+                self._kill_child_tree("eof")
+                self.stop_event.set()
+                self._write_state("stopped")
+            self.client_frames.stop()
+            writer.join(timeout=1)
 
 
 def print_status(
@@ -801,14 +995,14 @@ def print_status(
         if status == "running" and not _pid_is_running(pid):
             status = "stopped"
             pid = None
+        idle = IdlePolicy.from_config(scfg, cfg.get("default_idle_seconds", DEFAULT_IDLE_SECONDS))
         rows.append(
             {
                 "server": sid,
                 "priority": scfg.get("priority", "ondemand"),
-                "idle_seconds": scfg.get(
-                    "idle_seconds",
-                    cfg.get("default_idle_seconds", DEFAULT_IDLE_SECONDS),
-                ),
+                "idle_seconds": idle.soft,
+                "hard_idle_seconds": idle.hard,
+                "stateful": idle.stateful,
                 "status": status,
                 "pid": pid,
                 "wake_count": st.get("wake_count", 0),

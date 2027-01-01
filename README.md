@@ -11,11 +11,10 @@ I wanted something small enough to audit in one sitting, with no third-party dep
 ## How it works
 
 1. Your MCP client launches `mcp-standby-proxy --server <id>` over stdio.
-2. While the server is cold, `ping` returns immediately and cached `initialize`, `tools/list`, `resources/list`, and `prompts/list` responses come back from disk without spawning a child process.
-3. On the first non-cached call (such as `tools/call`) or when a request includes `"_refresh": true` in `params`, the proxy spawns the configured command, performs an internal `initialize` handshake, sends `notifications/initialized`, caches the initialize response, and forwards the call.
-4. Both newline-delimited JSON and LSP `Content-Length` framed JSON-RPC messages are supported.
-5. After `idle_seconds` with no in-flight requests, a background watchdog terminates the child process tree (`taskkill /T /F` on Windows, process-group `SIGTERM`/`SIGKILL` on POSIX). Cached metadata stays on disk so later discovery still avoids waking the server.
-6. Closing the client's stdin stops the child process tree cleanly and updates the server state file to `stopped`.
+2. `ping` is handled locally. Compatible cached `initialize` and unparameterized discovery responses (`tools/list`, `resources/list`, `prompts/list`) can be served without waking the child. Paginated requests bypass the cache.
+3. A live request wakes the configured child. The proxy runs `initialize` and sends `notifications/initialized` exactly once per generation before forwarding application work. `"_refresh": true` in request `params` bypasses cache and restarts an existing child; it is rejected while requests are in flight.
+4. The client can use newline-delimited JSON or LSP `Content-Length` framing for the session; child input is newline-delimited JSON. Concurrent requests are correlated by proxy-generated child IDs and responses can arrive out of order.
+5. With no in-flight requests, the watchdog applies the server's idle policy. Cached discovery metadata can survive reaping. Closing client stdin ends the proxy session and stops the child; it is not a way to drain outstanding work.
 
 Servers marked `"priority": "always_on"` start immediately and skip idle reaping.
 
@@ -26,7 +25,7 @@ Servers marked `"priority": "always_on"` start immediately and skip idle reaping
 
 ## Installation
 
-This PR targets package version `0.1.1`. Pin `mcp-standby-proxy==0.1.1` after the v0.1.1 release is published; this PR does not create a tag or release.
+Test `0.2.0` from a source checkout or wheel. Use the package-index pin `mcp-standby-proxy==0.2.0` only after publication; this change does not publish a package or release tag.
 
 Install from a local checkout or built wheel:
 
@@ -83,7 +82,7 @@ Start from [examples/mcp-standby.example.json](examples/mcp-standby.example.json
     },
     "docs": {
       "priority": "always_on",
-      "idle_seconds": 0,
+      "stateful": true,
       "sandbox_home": false,
       "command": "node",
       "args": [
@@ -104,7 +103,14 @@ Start from [examples/mcp-standby.example.json](examples/mcp-standby.example.json
 | `command` | required | Executable to launch for the child MCP server. On Windows, `.cmd` and `.bat` shims run through `cmd.exe /d /s /c`. |
 | `args` | `[]` | Argument list passed to `command`. |
 | `priority` | `"ondemand"` | Use `"ondemand"` for lazy wake and idle sleep, or `"always_on"` to keep the child running for the session. |
-| `idle_seconds` | `default_idle_seconds` (`240`) | Positive inactivity period before stopping an idle on-demand child. Use `priority: "always_on"` to disable idle reaping. |
+| `idle_seconds` | `default_idle_seconds` (`240`) | Backward-compatible soft idle window. |
+| `soft_idle_seconds` | `idle_seconds` | Positive seconds of inactivity before reaping an on-demand child unless it has a warm signal. Takes precedence over `idle_seconds`. |
+| `hard_idle_seconds` | unset | Optional positive inactivity limit, at least the soft window. Overrides warm signals, never an in-flight request. Not a maximum process age. |
+| `stateful` | `false` | Marks state-sensitive servers; `stateful: true` with `ondemand` warns on stderr. Does not itself keep the child alive. |
+| `keep_warm` | `false` | Track successful MCP `resources/subscribe` and `resources/unsubscribe` by URI for the current generation. |
+| `idle_exempt_methods`, `idle_exempt_tools` | `[]` | Each lists exact names. A matching successful live request or `tools/call` latches warmth for that child generation, supporting private open-handle APIs. |
+| `replay_context` | `false` | Accept a client-declared `_standbyReplay` snapshot on `initialize`. |
+| `forward_notifications` | `[]` | Explicit allowlist for supported child notifications. |
 | `sandbox_home` | `false` | When `true`, creates `<home>/sandboxes/<server_id>` (with `.config` and `.cache`) and redirects `USERPROFILE`, `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` there. It does not redirect `APPDATA`, `LOCALAPPDATA`, or `XDG_DATA_HOME`. |
 | `env` | `{}` | Extra environment variables merged after `sandbox_home` redirection. |
 | `cwd` | inherited | Working directory for the child process. |
@@ -142,10 +148,33 @@ mcp-standby-proxy --status
 
 The command prints JSON containing each server's priority, idle timeout, state (`uninitialized`, `standby`, `running`, `sleeping`, `stopped`, or `unknown`), live PID when running, wake count, and whether a discovery cache file exists.
 
+## Stateful sessions and reconnect
+
+Use `always_on` when a server must preserve memory, sockets, locks, subscriptions, or handles across quiet periods. It ignores both idle windows. For on-demand servers, uncached child activity resets the idle clock; local pings, cached responses, and unsolicited child notifications do not. Warmth defers only the soft window. An explicit method/tool trigger stays latched until that child exits or is reset; the proxy cannot infer a proprietary handle's close semantics. With `keep_warm`, an ordered successful unsubscribe clears its tracked URI; ambiguous overlap, unknown unsubscribe outcome, or tracking overflow conservatively keeps the generation warm until a hard timeout or exit. Always set a hard window if warmth must be bounded.
+
+Every fresh child gets a new MCP handshake. A client can opt in to restoring a small, fixed snapshot by setting `replay_context: true` for the server and including this extension in its initial `initialize.params`:
+
+```json
+{
+  "_standbyReplay": {
+    "roots": [{"uri": "file:///path/to/workspace", "name": "workspace"}],
+    "logLevel": "warning"
+  }
+}
+```
+
+The proxy keeps the declaration in memory for this client process only. It answers `roots/list` locally from the explicit snapshot (absolute local file URIs only) and, when declared, applies `logging/setLevel` after initialization. If the child does not support or rejects the setting, that wake fails before application traffic. A change in the negotiated protocol on wake requires the client to reconnect. The extension is not forwarded; nonparticipating clients get only the standard re-initialize handshake. The proxy does not advertise upstream sampling, elicitation, or dynamic roots to the child, and it rejects other child requests. The proxy never records or replays tool calls, subscriptions, or arbitrary client requests. Reconnect with a new client process to change the declaration.
+
+## Notifications and concurrency
+
+Opt in by exact notification method: `notifications/tools/list_changed`, `notifications/resources/list_changed`, `notifications/prompts/list_changed`, `notifications/resources/updated`, `notifications/message`, or `notifications/progress`. Only notifications from the current initialized child after the client's `notifications/initialized` are eligible. Progress must match an active client progress token. List-change notices invalidate the matching discovery cache even when forwarding is disabled. Notifications can be dropped under backpressure; do not rely on them as a durable event stream. Child logs and resource notifications can contain server-provided data; opt in only for children you trust.
+
+Up to 32 requests can be in flight. Clients must correlate responses by ID and use distinct simultaneous IDs; `notifications/cancelled` is forwarded for active requests with remapped IDs. Slow responses do not hold up subsequent live requests at the proxy. First wake, handshake, and explicit refresh are serialized startup barriers; a sequential child can still serialize its own work. Requests that time out or lose their child may already have run. A timeout is not a rollback; do not retry a mutation blindly.
+
 ## Limitations
 
-- Request forwarding is synchronous and has head-of-line blocking: one slow child response holds later requests on the same stdio channel. Non-initialization client notifications are currently dropped. Async multiplexing is deferred to `0.2.0`.
-- On-demand servers lose in-memory session state when reaped for inactivity. Set `priority` to `"always_on"` for servers that must keep open sockets or in-memory state between infrequent calls.
+- A generic stdio proxy cannot checkpoint child RAM or restore live sockets, external side effects, open handles, or subscriptions after termination. Only server-provided persistence/resume can restore server state. `always_on` avoids idle reaping, not crashes, explicit refresh, or client disconnects.
+- Input/output frames and buffering are bounded. Client framing cannot switch mid-session. Keep reading stdout: sustained backpressure can close the child session. Client notifications other than the initialization acknowledgement and active cancellation are not forwarded.
 - Because cached `tools/list`, `resources/list`, and `prompts/list` responses persist on disk, tool schema changes on an upgraded server are picked up after sending `"_refresh": true` in request `params` or deleting `<home>/cache/<server_id>.json`.
 - Each proxy process manages one configured server ID over stdio, matching how MCP clients launch stdio servers.
 

@@ -24,7 +24,7 @@
     },
     "docs": {
       "priority": "always_on",
-      "idle_seconds": 240,
+      "stateful": true,
       "sandbox_home": false,
       "command": "node",
       "args": [
