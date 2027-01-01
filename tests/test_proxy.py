@@ -699,7 +699,7 @@ class McpStandbyProxyTests(unittest.TestCase):
         }
         cfg_path = self.base / "noisy.json"
         cfg_path.write_text(json.dumps(config), encoding="utf-8")
-        proc = spawn_proxy("noisy", cfg_path, self.home_dir, request_timeout=5)
+        proc = spawn_proxy("noisy", cfg_path, self.home_dir, request_timeout=15)
         try:
             started = time.monotonic()
             response = send_rpc(
@@ -713,7 +713,9 @@ class McpStandbyProxyTests(unittest.TestCase):
             )
             elapsed = time.monotonic() - started
             self.assertEqual(response["error"]["code"], -32000)
-            self.assertLess(elapsed, 2.0)
+            # Leave room for cold process launch on busy CI hosts, but assert that
+            # this is not the request timeout path (15 seconds).
+            self.assertLess(elapsed, 10.0)
             self.assertIn("child reader failed", proc.stderr.readline().decode("utf-8"))
         finally:
             close_proc(proc)

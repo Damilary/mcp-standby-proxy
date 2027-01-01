@@ -406,6 +406,7 @@ class StandbyProxy:
         self.child: subprocess.Popen[bytes] | None = None
         self.child_frames: _Frames | None = None
         self.child_ready = False
+        self.child_notifications_ready = False
         self.warm = WarmState()
         self.client_mode = "jsonl"
         self.client_frames = _Frames()
@@ -513,6 +514,12 @@ class StandbyProxy:
                 return
             self.child = None
             self.child_ready = False
+            self.child_notifications_ready = False
+            # Fail pending requests before waiting on operating-system teardown.
+            # The child lock still prevents a new generation from starting early.
+            for child_id, pending in list(self.pending.items()):
+                failure = _error(pending.client_id, -32000, f"Child stopped ({reason})")
+                self._finish_locked(child_id, failure)
             frames, self.child_frames = self.child_frames, None
             if frames is not None:
                 frames.stop()
@@ -625,7 +632,7 @@ class StandbyProxy:
             self.cache_revision += 1
             if self.cache.pop(invalidated, None) is not None:
                 self._save_cache()
-        if not self.child_ready or not self.client_ready or method not in self.notification_methods:
+        if not self.child_notifications_ready or not self.client_ready or method not in self.notification_methods:
             return
         if not isinstance(params, dict):
             return
@@ -747,6 +754,7 @@ class StandbyProxy:
         if not self._queue_child_locked({"jsonrpc": "2.0", "method": "notifications/initialized"}):
             self._kill_child_tree("initialize failed")
             raise ChildInitializationError(_error(None, -32002, "Child initialization write unavailable"))
+        self.child_notifications_ready = True
         if self.replay.log_level is not None:
             capabilities = result.get("capabilities")
             if not isinstance(capabilities, dict) or "logging" not in capabilities:
@@ -765,6 +773,10 @@ class StandbyProxy:
     def _watchdog_loop(self) -> None:
         while not self.stop_event.wait(min(self.poll_interval, self.request_timeout)):
             with self.child_lock:
+                # EOF can be delayed by inherited output handles after the parent exits.
+                if self.child is not None and self.child.poll() is not None:
+                    self._kill_child_tree("child exited")
+                    continue
                 now = time.monotonic()
                 for child_id, pending in list(self.pending.items()):
                     if now >= pending.deadline:

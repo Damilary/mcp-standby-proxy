@@ -18,7 +18,7 @@ from mcp_standby_proxy.proxy import MAX_FRAME_BYTES
 from mcp_standby_proxy.session import MAX_PENDING, IdlePolicy, ReplayContext, WarmState
 
 CHILD = '''
-import json, sys
+import json, os, subprocess, sys
 log = sys.argv[1]
 slow = None
 count = 0
@@ -38,6 +38,13 @@ for line in sys.stdin:
         slow = i
     elif m == "hold":
         pass
+    elif m == "exit_with_stdout_open":
+        subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(3)"],
+                         stdin=subprocess.DEVNULL)
+        os._exit(1)
+    elif m == "logging/setLevel":
+        send(method="notifications/message", params={"level":"info","data":"configured"})
+        send(id=i, result={})
     elif m == "notifications/cancelled" and p.get("requestId") == slow:
         send(id=slow, error={"code":-32800,"message":"Cancelled"})
         slow = None
@@ -162,6 +169,15 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.call("fast", 1)["result"], {"fast": True})
         self.assertEqual(self.call("ping", 2)["result"], {})
 
+    def test_parent_exit_fails_each_pending_id_without_waiting_for_stdout_eof(self):
+        self.start(timeout=12)
+        self.send(rpc("hold", 1), rpc("exit_with_stdout_open", 2))
+        replies = {row["id"]: row["error"] for row in (self.receive(), self.receive())}
+        self.assertEqual(set(replies), {1, 2})
+        self.assertEqual({row["code"] for row in replies.values()}, {-32000})
+        self.assertTrue(all("child exited" in row["message"] for row in replies.values()))
+        self.assertEqual(self.call("fast", 1)["result"], {"fast": True})
+
     def test_in_flight_limit_and_duplicate_id_leave_ping_available(self):
         self.start(timeout=15)
         self.send(*(rpc("hold", i) for i in range(MAX_PENDING)))
@@ -190,7 +206,8 @@ class Sessions(unittest.TestCase):
         self.assertEqual(sum(msg.get("method") == "notifications/initialized" for msg in self.frames()), 1)
 
     def test_reconnect_restores_explicit_context_not_prior_tools(self):
-        self.start(stateful=True, soft_idle_seconds=0.35, replay_context=True)
+        self.start(stateful=True, soft_idle_seconds=0.35, replay_context=True,
+                   forward_notifications=["notifications/message"])
         decl = {"roots": [{"uri": "file:///example", "name": "example"}], "logLevel": "warning"}
         init = self.call("initialize", 1, {"protocolVersion": "2024-11-05", "_standbyReplay": decl,
                                           "capabilities": {"sampling": {}}, "custom": "not replayable"})
@@ -198,7 +215,13 @@ class Sessions(unittest.TestCase):
         self.send(rpc("notifications/initialized"))
         self.assertEqual(self.call("tools/call", 2)["result"], {"count": 1})
         wait_for_state(self.state, lambda row: row.get("status") == "sleeping", timeout=10)
-        self.assertEqual(self.call("rootsProbe", 3)["result"], {"roots": decl["roots"]})
+        self.send(rpc("rootsProbe", 3))
+        wake_notice = self.receive()
+        self.assertEqual(wake_notice.get("method"), "notifications/message")
+        self.assertEqual(wake_notice["params"]["data"], "configured")
+        roots_reply = self.receive()
+        self.assertEqual(roots_reply["id"], 3)
+        self.assertEqual(roots_reply["result"], {"roots": decl["roots"]})
         frames = self.frames()
         self.assertEqual(sum(m.get("method") == "tools/call" for m in frames), 1)
         settings = [m["params"] for m in frames if m.get("method") == "logging/setLevel"]
